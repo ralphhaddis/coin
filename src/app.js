@@ -481,6 +481,43 @@
     }
   });
 
+  document.addEventListener("keydown", async (event) => {
+    if (location.pathname !== "/review" || event.key !== "Enter") return;
+    if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target || target.closest("button, a")) return;
+
+    const categoryForm = target.closest("[data-category-form]");
+    if (categoryForm instanceof HTMLFormElement) {
+      const select = categoryForm.querySelector("select[name='category_id']");
+      if (!select?.value) return;
+      event.preventDefault();
+      const allSelects = Array.from(document.querySelectorAll("[data-category-form] select[name='category_id']"));
+      const idx = allSelects.indexOf(select);
+      const nextSelect = idx >= 0 ? allSelects[idx + 1] : null;
+      const saved = await saveCategoryForm(categoryForm);
+      if (saved && nextSelect?.isConnected) nextSelect.focus();
+      return;
+    }
+
+    const groupForm = target.closest("[data-group-row-form]");
+    if (groupForm instanceof HTMLFormElement) {
+      const acceptButton = groupForm.querySelector("[data-group-action='accept']");
+      if (!acceptButton) return;
+      event.preventDefault();
+      const select = groupForm.querySelector("select[name='category_id']");
+      const allSelects = Array.from(document.querySelectorAll("[data-group-row-form] select[name='category_id']"));
+      const idx = select ? allSelects.indexOf(select) : -1;
+      const nextSelect = idx >= 0 ? allSelects[idx + 1] : null;
+      acceptButton.click();
+      if (nextSelect) {
+        window.setTimeout(() => {
+          if (nextSelect.isConnected) nextSelect.focus();
+        }, 80);
+      }
+    }
+  });
+
   const saveCategoryForm = async (form) => {
     const id = form.dataset.transactionId;
     const button = form.querySelector("button");
@@ -709,7 +746,6 @@
     const sparklineSvg = root.querySelector("[data-trend-series]");
     const sparklineLine = sparklineSvg?.querySelector("[data-sparkline-line]");
     const sparklineDot = sparklineSvg?.querySelector("[data-sparkline-dot]");
-    const sparklineTitle = sparklineSvg?.querySelector("title");
     let trendSeries = null;
     if (sparklineSvg?.dataset.trendSeries) {
       try {
@@ -854,9 +890,6 @@
           const [lastX, lastY] = coords[coords.length - 1];
           sparklineDot.setAttribute("cx", lastX.toFixed(1));
           sparklineDot.setAttribute("cy", lastY.toFixed(1));
-          if (sparklineTitle) {
-            sparklineTitle.textContent = adjusted.map((item) => `${item.label} ${formatMoney(item.total)}`).join(" · ");
-          }
         }
       };
 

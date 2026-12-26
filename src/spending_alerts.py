@@ -27,7 +27,7 @@ DEFAULT_EXCLUDED_CATEGORIES = ("Rent",)
 MAX_ALERTS_PER_WEEK = 2
 MIN_COOLDOWN_HOURS = 48
 EVENING_HOUR_START = 18
-EVENING_HOUR_END = 22
+EVENING_HOUR_END = 23
 UNREVIEWED_MAX_RATIO = 0.35
 UNREVIEWED_MIN_PENCE = 3000  # £30
 DAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
@@ -231,6 +231,70 @@ def _load_spending_rows(
     return result
 
 
+def detect_recurring_payments(
+    connection: sqlite3.Connection,
+    *,
+    today: date | None = None,
+) -> list[dict[str, object]]:
+    """Deterministically detect regular monthly spending charges and recent price changes."""
+    ref_day = today or date.today()
+    start_day = ref_day - timedelta(days=180)
+    rows = _load_spending_rows(
+        connection,
+        start_date=start_day,
+        end_date=ref_day,
+        excluded_categories=set(),
+    )
+    grouped: dict[str, list[dict[str, object]]] = defaultdict(list)
+    for row in rows:
+        key = str(row["merchant_key"])
+        if key:
+            grouped[key].append(row)
+
+    results: list[dict[str, object]] = []
+    recent_cutoff = ref_day - timedelta(days=45)
+    for txs in grouped.values():
+        if len(txs) < 2:
+            continue
+        txs.sort(key=lambda r: r["date"])
+        dates = [r["date"] for r in txs]
+        latest_date = dates[-1]
+        if latest_date < recent_cutoff:
+            continue
+        gaps = [(dates[i] - dates[i - 1]).days for i in range(1, len(dates))]
+        if not gaps:
+            continue
+        med_gap = _median([float(g) for g in gaps])
+        if not (25.0 <= med_gap <= 35.0):
+            continue
+        in_window = sum(1 for g in gaps if 24 <= g <= 38)
+        if (in_window / len(gaps)) < 0.75:
+            continue
+        amounts = [int(r["amount_pence"]) for r in txs]
+        med_amt = _median([float(a) for a in amounts])
+        latest_amt = amounts[-1]
+        if med_amt < 100.0:
+            continue
+        tolerance = max(200.0, med_amt * 0.20)
+        if abs(latest_amt - med_amt) > tolerance:
+            continue
+        prev_amt = amounts[-2]
+        delta_pence = (latest_amt - prev_amt) if abs(latest_amt - prev_amt) >= 50 else 0
+        latest = txs[-1]
+        results.append({
+            "merchant": str(latest["merchant"]),
+            "category": str(latest["category"]),
+            "amount_pence": latest_amt,
+            "cadence": "monthly",
+            "count": len(txs),
+            "last_date": latest_date.isoformat(),
+            "delta_pence": delta_pence,
+        })
+
+    results.sort(key=lambda item: int(item["amount_pence"]), reverse=True)
+    return results
+
+
 def _unreviewed_outflow_stats(connection: sqlite3.Connection, start_date: date, end_date: date) -> tuple[int, int]:
     row = connection.execute(
         """SELECT
@@ -316,12 +380,33 @@ def detect_signals(
     else:
         empirical_share = linear_share
 
+    cur_by_cat: dict[str, int] = defaultdict(int)
+    cur_merch_groups: dict[str, list[dict[str, object]]] = defaultdict(list)
+    for r in cur_rows:
+        cur_by_cat[str(r["category"])] += int(r["amount_pence"])
+        cur_merch_groups[str(r["merchant_key"])].append(r)
+    top_week_cat = max(cur_by_cat.items(), key=lambda kv: kv[1])[0] if cur_by_cat else ""
+    top_week_cat_amt = int(cur_by_cat.get(top_week_cat, 0))
+    top_week_merch_rows = max(
+        cur_merch_groups.values(),
+        key=lambda mr: sum(int(x["amount_pence"]) for x in mr),
+        default=[],
+    )
+    top_week_merchant = str(top_week_merch_rows[0]["merchant"]) if top_week_merch_rows else ""
+
     signals: list[SpendingSignal] = []
 
     # 1. Day-of-week aware weekly pace / burn-rate
+    near_or_over_limit = (
+        cur_wtd >= int(target * 0.70)
+        if target is not None
+        else (len(completed_weeks) >= 4 and usual_wtd_pence > 0 and cur_wtd >= int(usual_wtd_pence * 1.35))
+    )
     day_name = DAY_NAMES[cur_weekday]
     remaining_days = 6 - cur_weekday
-    if cur_wtd > 0:
+    driver_note = f", mostly {top_week_cat}" if top_week_cat else ""
+    driver_ease = " Worth keeping everyday spending lighter for the rest of the week."
+    if cur_wtd > 0 and near_or_over_limit:
         projected = int(round(cur_wtd / empirical_share))
         if target is not None:
             pct = int(round(100.0 * cur_wtd / target))
@@ -329,92 +414,107 @@ def detect_signals(
             if cur_wtd >= target:
                 over = cur_wtd - target
                 sev = min(0.98, 0.78 + min(0.20, over / max(target, 1) * 0.4))
+                facts: dict[str, str] = {
+                    "day": day_name,
+                    "spent_wtd": _fmt_gbp(cur_wtd),
+                    "weekly_target": _fmt_gbp(target),
+                    "over_by": _fmt_gbp(over),
+                    "days_left": str(remaining_days),
+                }
+                allowed = {cur_wtd, target, over}
+                if top_week_cat:
+                    facts["main_driver_category"] = top_week_cat
+                    allowed.add(top_week_cat_amt)
+                if top_week_merchant:
+                    facts["main_driver_merchant"] = top_week_merchant
                 signals.append(SpendingSignal(
                     signal_type="weekly_pace",
                     severity=sev,
-                    facts={
-                        "day": day_name,
-                        "spent_wtd": _fmt_gbp(cur_wtd),
-                        "weekly_target": _fmt_gbp(target),
-                        "over_by": _fmt_gbp(over),
-                        "percent_of_target": f"{pct}%",
-                        "days_left": str(remaining_days),
-                    },
-                    allowed_amounts_pence={cur_wtd, target, over},
-                    fallback_title="Coin · Over weekly target",
-                    fallback_body=f"At {_fmt_gbp(cur_wtd)} for the week ({_fmt_gbp(over)} over your {_fmt_gbp(target)} target) with {remaining_days}d left.",
+                    facts=facts,
+                    allowed_amounts_pence=allowed,
+                    fallback_title="Coin · Over for the week",
+                    fallback_body=f"Already past your weekly limit{driver_note}. Worth keeping the rest of the week quiet.",
                 ))
             elif cur_wtd >= int(target * 0.75) and projected > int(target * 1.10):
                 per_day = int(round(remaining / max(remaining_days, 1)))
                 sev = min(0.88, 0.62 + max(0.0, (projected - target) / max(target, 1)) * 0.35)
+                facts = {
+                    "day": day_name,
+                    "spent_wtd": _fmt_gbp(cur_wtd),
+                    "weekly_target": _fmt_gbp(target),
+                    "remaining": _fmt_gbp(remaining),
+                    "days_left": str(remaining_days),
+                    "projected_week": _fmt_gbp(projected),
+                }
+                allowed = {cur_wtd, target, projected, remaining, per_day}
+                if top_week_cat:
+                    facts["main_driver_category"] = top_week_cat
+                    allowed.add(top_week_cat_amt)
+                if top_week_merchant:
+                    facts["main_driver_merchant"] = top_week_merchant
                 signals.append(SpendingSignal(
                     signal_type="weekly_pace",
                     severity=sev,
-                    facts={
-                        "day": day_name,
-                        "spent_wtd": _fmt_gbp(cur_wtd),
-                        "weekly_target": _fmt_gbp(target),
-                        "percent_of_target": f"{pct}%",
-                        "projected_week": _fmt_gbp(projected),
-                        "remaining": _fmt_gbp(remaining),
-                        "days_left": str(remaining_days),
-                        "per_day_left": _fmt_gbp(per_day),
-                    },
-                    allowed_amounts_pence={cur_wtd, target, projected, remaining, per_day},
-                    fallback_title="Coin · Quick pace this week",
+                    facts=facts,
+                    allowed_amounts_pence=allowed,
+                    fallback_title="Coin · Moving fast",
                     fallback_body=(
-                        f"{_fmt_gbp(cur_wtd)} spent by {SHORT_DAYS[cur_weekday]} ({pct}% of {_fmt_gbp(target)}), "
-                        f"pacing {_fmt_gbp(projected)}. {_fmt_gbp(remaining)} left for {remaining_days}d."
+                        f"Moving a bit fast for a {day_name}{driver_note}. "
+                        f"Worth keeping everyday spending light with {_fmt_gbp(remaining)} left."
                     ),
                 ))
         elif len(completed_weeks) >= 4 and usual_wtd_pence > 0:
             if cur_wtd >= 6000 and cur_wtd > usual_wtd_pence * 1.55:
                 ratio = cur_wtd / usual_wtd_pence
                 sev = min(0.84, 0.55 + (ratio - 1.5) * 0.25)
+                facts = {
+                    "day": day_name,
+                    "spent_wtd": _fmt_gbp(cur_wtd),
+                    "usual_by_day": _fmt_gbp(usual_wtd_pence),
+                    "projected_week": _fmt_gbp(projected),
+                }
+                allowed = {cur_wtd, usual_wtd_pence, projected}
+                if top_week_cat:
+                    facts["main_driver_category"] = top_week_cat
+                    allowed.add(top_week_cat_amt)
+                if top_week_merchant:
+                    facts["main_driver_merchant"] = top_week_merchant
                 signals.append(SpendingSignal(
                     signal_type="weekly_pace",
                     severity=sev,
-                    facts={
-                        "day": day_name,
-                        "spent_wtd": _fmt_gbp(cur_wtd),
-                        "usual_by_day": _fmt_gbp(usual_wtd_pence),
-                        "projected_week": _fmt_gbp(projected),
-                    },
-                    allowed_amounts_pence={cur_wtd, usual_wtd_pence, projected},
-                    fallback_title="Coin · Heavier week so far",
-                    fallback_body=(
-                        f"{_fmt_gbp(cur_wtd)} spent by {SHORT_DAYS[cur_weekday]} vs your usual {_fmt_gbp(usual_wtd_pence)} "
-                        f"by this point. Pacing {_fmt_gbp(projected)}."
-                    ),
+                    facts=facts,
+                    allowed_amounts_pence=allowed,
+                    fallback_title="Coin · Heavier week",
+                    fallback_body=f"Spending is running ahead of your usual {day_name}{driver_note}.{driver_ease}",
                 ))
 
-    # 2. Pre-weekend headroom (Thu/Fri only, target set)
-    if target is not None and cur_weekday in (3, 4) and len(completed_weeks) >= 4:
+    # 2. Pre-weekend headroom (Thu/Fri only, target set, near limit)
+    if near_or_over_limit and target is not None and cur_weekday in (3, 4) and len(completed_weeks) >= 4:
         remaining = target - cur_wtd
         if 0 < remaining < usual_fri_sun_pence * 0.75 and cur_wtd >= int(target * 0.55):
+            facts = {
+                "day": day_name,
+                "remaining": _fmt_gbp(remaining),
+                "usual_weekend": _fmt_gbp(usual_fri_sun_pence),
+                "weekly_target": _fmt_gbp(target),
+            }
+            if top_week_cat:
+                facts["main_driver_category"] = top_week_cat
             signals.append(SpendingSignal(
                 signal_type="weekend_headroom",
                 severity=0.66,
-                facts={
-                    "day": day_name,
-                    "remaining": _fmt_gbp(remaining),
-                    "usual_weekend": _fmt_gbp(usual_fri_sun_pence),
-                    "weekly_target": _fmt_gbp(target),
-                },
+                facts=facts,
                 allowed_amounts_pence={remaining, usual_fri_sun_pence, target, cur_wtd},
-                fallback_title="Coin · Tight weekend headroom",
+                fallback_title="Coin · Tight weekend",
                 fallback_body=(
-                    f"{_fmt_gbp(remaining)} left in your {_fmt_gbp(target)} week heading into the weekend. "
-                    f"You usually spend around {_fmt_gbp(usual_fri_sun_pence)} Fri–Sun."
+                    f"Only {_fmt_gbp(remaining)} left heading into the weekend{driver_note}. "
+                    "Might be a good one to keep low-key."
                 ),
             ))
 
-    # 3. Category outlier (robust median + IQR)
-    cur_by_cat: dict[str, int] = defaultdict(int)
-    for r in cur_rows:
-        cur_by_cat[str(r["category"])] += int(r["amount_pence"])
+    # 3. Category outlier (robust median + IQR, gated on near/over limit)
     best_cat_signal: SpendingSignal | None = None
-    for cat, cat_wtd in cur_by_cat.items():
+    for cat, cat_wtd in (cur_by_cat.items() if near_or_over_limit else ()):
         if cat_wtd < 2500:
             continue
         hist_vals = [float(hist_cat_weeks[cat].get(w, 0)) for w in completed_weeks]
@@ -439,9 +539,8 @@ def detect_signals(
                 allowed_amounts_pence={cat_wtd, med_pence, cur_wtd},
                 fallback_title=f"Coin · {cat}",
                 fallback_body=(
-                    f"{cat} is at {_fmt_gbp(cat_wtd)} this week, up from your usual {_fmt_gbp(med_pence)}/wk."
-                    if med_pence > 0
-                    else f"{cat} is at {_fmt_gbp(cat_wtd)} this week, well above your usual baseline."
+                    f"{cat} took a big chunk of the week ({_fmt_gbp(cat_wtd)}). "
+                    "Worth keeping everyday spending light for the rest of the week."
                 ),
             )
             if best_cat_signal is None or cand.severity > best_cat_signal.severity:
@@ -449,8 +548,8 @@ def detect_signals(
     if best_cat_signal is not None:
         signals.append(best_cat_signal)
 
-    # 4. One-off vs everyday habit decomposition
-    if cur_rows and cur_wtd >= 6000:
+    # 4. One-off vs everyday habit decomposition (gated on near/over limit)
+    if near_or_over_limit and cur_rows and cur_wtd >= 6000:
         elevated = (
             (target is not None and cur_wtd >= int(target * 0.75))
             or (len(completed_weeks) >= 4 and usual_wtd_pence > 0 and cur_wtd >= int(usual_wtd_pence * 1.4))
@@ -472,18 +571,18 @@ def detect_signals(
                         "everyday_spend": _fmt_gbp(rest_amt),
                     },
                     allowed_amounts_pence={cur_wtd, big_amt, rest_amt},
-                    fallback_title="Coin · One-off week",
+                    fallback_title="Coin · Mostly one-off",
                     fallback_body=(
-                        f"{_fmt_gbp(cur_wtd)} spent this week, mostly one {_fmt_gbp(big_amt)} "
-                        f"{biggest['category']} charge. Everyday spend is {_fmt_gbp(rest_amt)}."
+                        f"Mostly one {biggest['category']} charge ({_fmt_gbp(big_amt)}). "
+                        "Day-to-day is fine — just keep the rest of the week light."
                     ),
                 ))
 
-    # 5. Small-purchase frequency ("thousand cuts")
+    # 5. Small-purchase frequency ("thousand cuts", gated on near/over limit)
     small_rows = [r for r in cur_rows if int(r["amount_pence"]) <= 1500]
     small_count = len(small_rows)
     small_total = sum(int(r["amount_pence"]) for r in small_rows)
-    if len(recent_12_weeks) >= 4 and small_count >= 6 and small_total >= 4000:
+    if near_or_over_limit and len(recent_12_weeks) >= 4 and small_count >= 6 and small_total >= 4000:
         med_small_count = _median([float(hist_small_counts.get(w, 0)) for w in recent_12_weeks])
         if small_count >= max(6.0, med_small_count * 1.8):
             signals.append(SpendingSignal(
@@ -495,19 +594,16 @@ def detect_signals(
                     "small_tx_total": _fmt_gbp(small_total),
                 },
                 allowed_amounts_pence={small_total, cur_wtd, 1500},
-                fallback_title="Coin · Lots of small taps",
+                fallback_title="Coin · Small stuff adding up",
                 fallback_body=(
-                    f"{small_count} purchases under £15 since Monday ({_fmt_gbp(small_total)} total), "
-                    f"vs roughly {int(round(med_small_count))} normally."
+                    f"Lots of small taps since Monday ({small_count} under £15). "
+                    "Those are quietly eating into the week."
                 ),
             ))
 
-    # 6. Repeat merchant creep (3+ visits this week, above baseline)
-    cur_merch_groups: dict[str, list[dict[str, object]]] = defaultdict(list)
-    for r in cur_rows:
-        cur_merch_groups[str(r["merchant_key"])].append(r)
+    # 6. Repeat merchant creep (3+ visits this week, above baseline, gated on near/over limit)
     best_merch_signal: SpendingSignal | None = None
-    for mkey, mrows in cur_merch_groups.items():
+    for mkey, mrows in (cur_merch_groups.items() if near_or_over_limit else ()):
         if len(mrows) < 3:
             continue
         mtotal = sum(int(r["amount_pence"]) for r in mrows)
@@ -526,7 +622,7 @@ def detect_signals(
                 },
                 allowed_amounts_pence={mtotal, cur_wtd},
                 fallback_title=f"Coin · {label}",
-                fallback_body=f"{len(mrows)} stops at {label} this week, adding up to {_fmt_gbp(mtotal)}.",
+                fallback_body=f"You have hit {label} {len(mrows)} times already this week. Might be worth skipping the next one.",
             )
             if best_merch_signal is None or mtotal > max(best_merch_signal.allowed_amounts_pence or {0}):
                 best_merch_signal = cand
@@ -557,8 +653,8 @@ def detect_signals(
                 allowed_amounts_pence={streak_avg, baseline_wk},
                 fallback_title="Coin · High-spend run",
                 fallback_body=(
-                    f"{over_streak} straight weeks above your {_fmt_gbp(baseline_wk)} {label} "
-                    f"(averaging {_fmt_gbp(streak_avg)}/wk)."
+                    f"That is {over_streak} straight weeks over your {label}. "
+                    "Might be time for a quieter one."
                 ),
             ))
     if len(completed_weeks) >= 12:
@@ -592,10 +688,10 @@ def detect_signals(
                         "top_category_30d": _fmt_gbp(top_cat_amt),
                     },
                     allowed_amounts_pence={last_30_total, prev_30_avg, top_cat_amt},
-                    fallback_title="Coin · 30-day drift",
+                    fallback_title="Coin · Spending drifting up",
                     fallback_body=(
-                        f"Last 30 days ran {_fmt_gbp(last_30_total)} vs {_fmt_gbp(prev_30_avg)}/mo previously"
-                        + (f", led by {top_cat} ({_fmt_gbp(top_cat_amt)})." if top_cat else ".")
+                        f"Your last month has crept up on the one before"
+                        + (f", mostly through {top_cat}." if top_cat else ".")
                     ),
                 ))
 
@@ -607,7 +703,7 @@ def detect_signals(
     for r in rows:
         if r["date"] > cutoff_30 and str(r["merchant_key"]) not in prior_merchants:
             recent_new[str(r["merchant_key"])].append(r)
-    if recent_new and len(completed_weeks) >= 8:
+    if near_or_over_limit and recent_new and len(completed_weeks) >= 8:
         new_key, new_rows = max(recent_new.items(), key=lambda kv: sum(int(r["amount_pence"]) for r in kv[1]))
         new_total = sum(int(r["amount_pence"]) for r in new_rows)
         if len(new_rows) >= 3 and new_total >= 3000 and new_key:
@@ -622,7 +718,7 @@ def detect_signals(
                 },
                 allowed_amounts_pence={new_total},
                 fallback_title="Coin · New habit",
-                fallback_body=f"{label} is new this month: {len(new_rows)} visits totalling {_fmt_gbp(new_total)}.",
+                fallback_body=f"{label} is a new regular this month ({len(new_rows)} visits). Worth checking if you want that to stick.",
             ))
 
     # 9. Quiet positive streak (Sunday only, short & simple)
@@ -646,7 +742,7 @@ def detect_signals(
                 },
                 allowed_amounts_pence={cur_wtd, baseline_wk},
                 fallback_title="Coin",
-                fallback_body=f"{under_streak} weeks under {label}. Nice and steady.",
+                fallback_body=f"{under_streak} weeks under {label}. Steady going.",
             ))
 
     signals.sort(key=lambda s: s.severity, reverse=True)
@@ -673,6 +769,27 @@ def validate_copy(title: str, body: str, signal: SpendingSignal) -> bool:
         return False
     if "!" in t or "!" in b:
         return False
+    # Anti-clutter guardrail: keep notifications conversational, not a wall of stats.
+    stat_tokens = re.findall(r"(?:£\s*[0-9][0-9,]*(?:\.[0-9]{1,2})?|[0-9]+%)", f"{t} {b}")
+    if len(stat_tokens) > 3:
+        return False
+    # Guard against leaked prompt keys / snake_case and spreadsheet jargon.
+    if "_" in t or "_" in b:
+        return False
+    combined_lower = f"{t} {b}".casefold()
+    facts_lower = " ".join(str(v) for v in signal.facts.values()).casefold()
+    for jargon in ("baseline", "vendor", "merchant", "category", "bill"):
+        if re.search(rf"\b{re.escape(jargon)}\b", combined_lower) and not re.search(rf"\b{re.escape(jargon)}\b", facts_lower):
+            return False
+    # Guard against invented spending categories/topics not present in this signal's facts.
+    for term in (
+        "groceries", "utilities", "rent", "transport", "education",
+        "going out", "retail", "activities", "medical", "holiday",
+        "dining", "meals", "travel", "shopping", "takeaway", "coffee",
+        "subscriptions", "clothes", "fuel", "eating out",
+    ):
+        if re.search(rf"\b{re.escape(term)}\b", combined_lower) and term not in facts_lower:
+            return False
     mentioned = _extract_gbp_amounts_pence(f"{t} {b}")
     allowed = signal.allowed_amounts_pence
     for amt in mentioned:
@@ -687,9 +804,7 @@ def _run_apple_narrator(signal: SpendingSignal, *, timeout: float = 8.0) -> tupl
     payload = json.dumps({
         "signal_type": signal.signal_type,
         "summary_facts": signal.facts,
-        "fallback_title": signal.fallback_title,
-        "fallback_body": signal.fallback_body,
-        "tone_hint": "casual, conversational, dry, unemotional",
+        "tone_hint": "casual, conversational, dry, unemotional, light on numbers",
     })
     try:
         proc = subprocess.run(
@@ -722,7 +837,8 @@ def narrate_signal(
     narrator_fn: Callable[[SpendingSignal], tuple[str, str] | None] | None = None,
 ) -> tuple[str, str, str]:
     """Return (title, body, narrator_used) with numeric fidelity guardrail."""
-    if use_apple_model:
+    # Keep streak and monthly drift deterministic to avoid small-model quirks/hallucinations.
+    if use_apple_model and signal.signal_type not in ("positive_streak", "monthly_trend_drift"):
         fn = narrator_fn or _run_apple_narrator
         candidate = fn(signal)
         if candidate is not None and validate_copy(candidate[0], candidate[1], signal):

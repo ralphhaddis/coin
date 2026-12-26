@@ -553,6 +553,11 @@ def _sync_unlocked(
         rows = connection.execute(
             "SELECT account_uid, last_booked_date, last_success_at, retry_after_utc FROM enable_banking_accounts WHERE account_uid LIKE 'synci:%'"
         ).fetchall()
+    if not dry_run:
+        try:
+            bsc.maybe_create_weekly_backup(database, now=now_dt, keep=7)
+        except OSError:
+            pass
     linked_ids = [str(r["account_uid"]).removeprefix("synci:").strip() for r in rows if r["account_uid"]]
 
     if not effective_force and not dry_run and rows:

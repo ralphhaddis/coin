@@ -33,6 +33,17 @@ xcrun swiftc -parse-as-library -swift-version 5 \
   -framework AppKit -framework Foundation -framework WebKit \
   -o "$COIN_CONTENTS/MacOS/Coin"
 
+# Also build the optional Apple Foundation Models narrator helper if available.
+if [ -f "$COIN_PROJECT/macos/narrator/main.swift" ]; then
+  mkdir -p "$COIN_PROJECT/macos/narrator/.build"
+  if ! xcrun swiftc -parse-as-library -swift-version 5 \
+    "$COIN_PROJECT/macos/narrator/main.swift" \
+    -framework Foundation -framework FoundationModels \
+    -o "$COIN_PROJECT/macos/narrator/.build/coin-narrator" 2>/dev/null; then
+    echo "Note: skipped building coin-narrator (FoundationModels SDK unavailable); deterministic phrasing will be used."
+  fi
+fi
+
 # Build outside Documents/File Provider folders: those can attach Finder
 # metadata that codesign rejects as a resource fork.
 xattr -cr "$COIN_APP"

@@ -259,6 +259,19 @@ input:focus, select:focus, button:focus-visible, a:focus-visible { outline: 1px 
 .alerts-preview strong { display: block; color: var(--amber); margin-bottom: 3px; font-weight: 500; }
 .alerts-preview p { color: var(--text); margin: 0; }
 .alerts-preview small { display: block; margin-top: 6px; color: var(--muted); }
+.week-pace { margin-top: 8px; }
+.week-pace-track { height: 4px; background: #292f35; overflow: hidden; }
+.week-pace-fill { display: block; height: 100%; background: var(--green); transition: width 260ms cubic-bezier(.22, 1, .36, 1), background-color 180ms ease; }
+.week-pace-fill.is-over { background: var(--red); }
+.week-pace-meta { display: block; margin-top: 4px; color: var(--muted); font-size: var(--font-small); font-variant-numeric: tabular-nums; }
+.recurring-panel > summary { list-style: none; cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.recurring-panel > summary::-webkit-details-marker { display: none; }
+.recurring-panel > summary span { font-size: 13px; font-weight: 500; color: #f0f3f6; }
+.recurring-panel > summary small { color: var(--muted); font-size: var(--font-small); margin-left: auto; }
+.recurring-panel > summary::after { content: "+"; color: var(--muted); margin-left: 8px; }
+.recurring-panel[open] > summary::after { content: "−"; color: var(--green); }
+.recurring-panel > .table-wrap, .recurring-panel > .empty { margin-top: 10px; border-top: 1px solid #30373e; padding-top: 8px; }
+.recurring-delta { color: var(--amber); margin-left: 4px; font-size: var(--font-small); }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }

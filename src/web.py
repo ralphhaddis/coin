@@ -497,7 +497,7 @@ def _spending_trend_series(connection: sqlite3.Connection, period: str, anchor: 
     ]
 
 
-def _sparkline_svg(series: list[dict[str, object]]) -> str:
+def _sparkline_svg(series: list[dict[str, object]], period: str = "month") -> str:
     if len(series) < 2:
         return ""
     values = [int(item["total"]) for item in series]
@@ -512,12 +512,17 @@ def _sparkline_svg(series: list[dict[str, object]]) -> str:
         coords.append((x, y))
     points = " ".join(f"{x:.1f},{y:.1f}" for x, y in coords)
     last_x, last_y = coords[-1]
-    tooltip = " · ".join(f"{item['label']} {money(int(item['total']))}" for item in series)
+    trend_labels = {
+        "week": "Weekly trend",
+        "month": "Monthly trend",
+        "year": "Yearly trend",
+    }
+    trend_label = trend_labels.get(period, "Spending trend")
     payload = esc(json.dumps(series, separators=(",", ":")))
     return (
         f'<svg class="spend-sparkline" viewBox="0 0 112 28" width="112" height="28" '
-        f'role="img" aria-label="Spending trend" data-trend-series="{payload}">'
-        f'<title>{esc(tooltip)}</title>'
+        f'role="img" aria-label="{esc(trend_label)}" data-trend-series="{payload}">'
+        f'<title>{esc(trend_label)}</title>'
         f'<polyline class="sparkline-line" data-sparkline-line points="{points}"/>'
         f'<circle class="sparkline-dot" data-sparkline-dot cx="{last_x:.1f}" cy="{last_y:.1f}" r="2.5"/>'
         f'</svg>'
@@ -550,6 +555,7 @@ def dashboard(period: str = "month", anchor_text: str = "") -> str:
                ORDER BY t.transaction_date DESC,t.transaction_id DESC LIMIT 8""", date_params
         ).fetchall()
         trend_series = _spending_trend_series(connection, period, anchor)
+        alert_settings = spending_alerts.get_settings(connection) if period == "week" else None
         imports = connection.execute("SELECT COUNT(*) FROM imports").fetchone()[0]
     max_total = max([row["total"] for row in breakdown], default=1) or 1
     bars = "".join(
@@ -579,7 +585,21 @@ def dashboard(period: str = "month", anchor_text: str = "") -> str:
         next_link = '<span class="range-arrow range-arrow-placeholder" aria-hidden="true"></span>'
     review_href = "/review" if period == "all" else f"/review?period={period}&amp;date={anchor.isoformat()}"
     transactions_href = "/transactions" if bounds is None else f"/transactions?from={bounds[0]}&amp;to={bounds[1]}"
-    sparkline_html = _sparkline_svg(trend_series)
+    sparkline_html = _sparkline_svg(trend_series, period)
+    week_pace_html = ""
+    if period == "week" and alert_settings:
+        target_pence = alert_settings.get("weekly_target_pence")
+        if isinstance(target_pence, int) and target_pence > 0:
+            excluded_cats = set(alert_settings.get("excluded_categories") or [])
+            eligible_spend = sum(int(r["total"]) for r in breakdown if str(r["name"]) not in excluded_cats)
+            pace_pct = min(100, int(round(100.0 * eligible_spend / target_pence)))
+            over_cls = " is-over" if eligible_spend > target_pence else ""
+            week_pace_html = (
+                f'<div class="week-pace">'
+                f'<div class="week-pace-track"><span class="week-pace-fill{over_cls}" style="width:{pace_pct}%"></span></div>'
+                f'<small class="week-pace-meta">{esc(f"{money(eligible_spend)} / {money(target_pence)} weekly target")}</small>'
+                f'</div>'
+            )
     date_form = (
         '<form class="range-date-form range-date-placeholder" aria-hidden="true"><input type="date" tabindex="-1"><button type="button" tabindex="-1">Go</button></form>'
         if period == "all"
@@ -587,7 +607,7 @@ def dashboard(period: str = "month", anchor_text: str = "") -> str:
     )
     tr = "".join(f'<tr><td>{esc(r["transaction_date"])}</td><td class="merchant">{esc(r["raw_description"])}</td><td>{esc(r["account_name"])}</td><td>{category_tag(r["category"] or "Uncategorised")}</td><td class="amount {"negative" if r["amount_pence"]<0 else "positive"}">{money_number(r["amount_pence"])}</td></tr>' for r in recent)
     body = f"""<div class="page-head"><h1>Overview</h1><div class="range-tools"><div class="segmented">{periods}</div><div class="range-picker">{previous_link}<strong>{range_label}</strong>{next_link}{date_form}</div></div></div>
-      <section class="stats overview-stats"><div class="total-spending"><small data-total-spending-label data-base-label="Total spending · {esc(range_label)}">Total spending · {esc(range_label)}</small><div class="total-spending-row"><strong data-total-spending-value data-base-total-pence="{stats["spend"]}">{money(stats["spend"])}</strong>{sparkline_html}</div></div><div><small>To review</small><strong><a href="{review_href}" data-spa-link>{stats["pending"] or 0}</a></strong></div></section>
+      <section class="stats overview-stats"><div class="total-spending"><small data-total-spending-label data-base-label="Total spending · {esc(range_label)}">Total spending · {esc(range_label)}</small><div class="total-spending-row"><strong data-total-spending-value data-base-total-pence="{stats["spend"]}">{money(stats["spend"])}</strong>{sparkline_html}</div>{week_pace_html}</div><div><small>To review</small><strong><a href="{review_href}" data-spa-link>{stats["pending"] or 0}</a></strong></div></section>
       <section class="panel"><div class="panel-head"><h2>Categories</h2><a href="{transactions_href}" data-spa-link>All transactions →</a></div>{bars}</section>
       <section class="panel"><div class="panel-head"><h2>Recent</h2><a href="{transactions_href}" data-spa-link>Browse →</a></div><div class="table-wrap"><table><thead><tr><th>Date</th><th>Description</th><th>Account</th><th>Category</th><th class="right">Amount (£)</th></tr></thead><tbody>{tr or '<tr><td colspan="5" class="empty">No transactions</td></tr>'}</tbody></table></div></section>"""
     return shell("Overview", "home", body)
@@ -958,6 +978,7 @@ def tools_page(notice: str = "") -> str:
         manual_count = connection.execute("SELECT COUNT(*) FROM training_examples WHERE label_origin='manual'").fetchone()[0]
         pending_count = connection.execute("SELECT COUNT(*) FROM transactions WHERE review_required=1 OR category_id IS NULL").fetchone()[0]
         alert_settings = spending_alerts.get_settings(connection)
+        recurring = spending_alerts.detect_recurring_payments(connection)
         spending_cats = [
             str(r["name"])
             for r in connection.execute(
@@ -991,7 +1012,36 @@ def tools_page(notice: str = "") -> str:
         '<div class="alerts-preview" data-spending-alerts-output hidden></div>'
         '</section>'
     )
-    body = f'''<div class="page-head"><h1>Tools</h1></div>{alerts_panel}<section class="panel tool-list"><div><b>Reclassify pending</b><small>{pending_count} rows · model uses {training_count} examples</small></div><form method="post" action="/reclassify"><button class="button" type="submit">Run</button></form></section><section class="panel tool-list"><div><b>Evaluate model</b><small>Chronological holdout report</small></div><form method="post" action="/evaluate"><button class="button" type="submit">Run</button></form></section><section class="panel tool-list"><div><b>Model errors</b><small>Review holdout misclassifications</small></div><a class="button" href="/model-errors">Open</a></section><section class="panel tool-list"><div><b>Training data</b><small>{manual_count} manually reviewed · {training_count} total</small></div><a class="button" href="/training">Browse</a></section>'''
+    recurring_monthly_total = sum(int(item["amount_pence"]) for item in recurring)
+    if recurring:
+        rec_row_parts = []
+        for item in recurring:
+            delta_pence = int(item["delta_pence"])
+            delta_html = ""
+            if delta_pence:
+                sign = "+" if delta_pence > 0 else "−"
+                delta_html = f' <small class="recurring-delta">{sign}{money(abs(delta_pence))}</small>'
+            rec_row_parts.append(
+                f'<tr><td class="merchant">{esc(item["merchant"])}</td>'
+                f'<td>{category_tag(str(item["category"]))}</td>'
+                f'<td>{esc(item["last_date"])}</td>'
+                f'<td class="amount">{money_number(-int(item["amount_pence"]))}{delta_html}</td></tr>'
+            )
+        rec_rows = "".join(rec_row_parts)
+        recurring_body = (
+            '<div class="table-wrap"><table>'
+            '<thead><tr><th>Merchant</th><th>Category</th><th>Last</th><th class="right">Amount (£)</th></tr></thead>'
+            f'<tbody>{rec_rows}</tbody></table></div>'
+        )
+    else:
+        recurring_body = '<p class="empty">No recurring monthly payments detected yet.</p>'
+    recurring_panel = (
+        '<details class="panel recurring-panel">'
+        f'<summary><span>Recurring payments</span><small>{len(recurring)} detected · {money(recurring_monthly_total)}/mo</small></summary>'
+        f'{recurring_body}'
+        '</details>'
+    )
+    body = f'''<div class="page-head"><h1>Tools</h1></div>{alerts_panel}{recurring_panel}<section class="panel tool-list"><div><b>Reclassify pending</b><small>{pending_count} rows · model uses {training_count} examples</small></div><form method="post" action="/reclassify"><button class="button" type="submit">Run</button></form></section><section class="panel tool-list"><div><b>Evaluate model</b><small>Chronological holdout report</small></div><form method="post" action="/evaluate"><button class="button" type="submit">Run</button></form></section><section class="panel tool-list"><div><b>Model errors</b><small>Review holdout misclassifications</small></div><a class="button" href="/model-errors">Open</a></section><section class="panel tool-list"><div><b>Training data</b><small>{manual_count} manually reviewed · {training_count} total</small></div><a class="button" href="/training">Browse</a></section>'''
     return shell("Tools", "tools", body, notice)
 
 
