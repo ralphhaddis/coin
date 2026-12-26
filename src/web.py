@@ -555,7 +555,7 @@ def dashboard(period: str = "month", anchor_text: str = "") -> str:
                ORDER BY t.transaction_date DESC,t.transaction_id DESC LIMIT 8""", date_params
         ).fetchall()
         trend_series = _spending_trend_series(connection, period, anchor)
-        alert_settings = spending_alerts.get_settings(connection) if period == "week" else None
+        alert_settings = spending_alerts.get_settings(connection) if period in ("week", "month") else None
         imports = connection.execute("SELECT COUNT(*) FROM imports").fetchone()[0]
     max_total = max([row["total"] for row in breakdown], default=1) or 1
     bars = "".join(
@@ -587,19 +587,30 @@ def dashboard(period: str = "month", anchor_text: str = "") -> str:
     transactions_href = "/transactions" if bounds is None else f"/transactions?from={bounds[0]}&amp;to={bounds[1]}"
     sparkline_html = _sparkline_svg(trend_series, period)
     week_pace_html = ""
-    if period == "week" and alert_settings:
+    if period in ("week", "month") and alert_settings:
         target_pence = alert_settings.get("weekly_target_pence")
         if isinstance(target_pence, int) and target_pence > 0:
             excluded_cats = set(alert_settings.get("excluded_categories") or [])
             eligible_spend = sum(int(r["total"]) for r in breakdown if str(r["name"]) not in excluded_cats)
-            pace_pct = min(100, int(round(100.0 * eligible_spend / target_pence)))
-            over_cls = " is-over" if eligible_spend > target_pence else ""
-            week_pace_html = (
-                f'<div class="week-pace">'
-                f'<div class="week-pace-track"><span class="week-pace-fill{over_cls}" style="width:{pace_pct}%"></span></div>'
-                f'<small class="week-pace-meta">{esc(f"{money(eligible_spend)} / {money(target_pence)} weekly target")}</small>'
-                f'</div>'
-            )
+            if period == "week":
+                period_target_pence = target_pence
+                target_label = "weekly target"
+            elif bounds:
+                days_in_month = (end_date - start_date).days + 1
+                period_target_pence = int(round((target_pence * days_in_month / 7.0) / 100.0)) * 100
+                target_label = "monthly target"
+            else:
+                period_target_pence = 0
+                target_label = ""
+            if period_target_pence > 0:
+                pace_pct = min(100, int(round(100.0 * eligible_spend / period_target_pence)))
+                over_cls = " is-over" if eligible_spend > period_target_pence else ""
+                week_pace_html = (
+                    f'<div class="week-pace">'
+                    f'<div class="week-pace-track"><span class="week-pace-fill{over_cls}" style="width:{pace_pct}%"></span></div>'
+                    f'<small class="week-pace-meta">{esc(f"{money(eligible_spend)} / {money(period_target_pence)} {target_label}")}</small>'
+                    f'</div>'
+                )
     date_form = (
         '<form class="range-date-form range-date-placeholder" aria-hidden="true"><input type="date" tabindex="-1"><button type="button" tabindex="-1">Go</button></form>'
         if period == "all"

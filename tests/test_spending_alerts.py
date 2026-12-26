@@ -336,6 +336,14 @@ class SpendingAlertsTestCase(unittest.TestCase):
             self.assertIn("week-pace", week_with_target)
             self.assertIn("£45.00 / £100.00 weekly target", week_with_target)
 
+            month_with_target = web.dashboard("month", today.isoformat())
+            self.assertIn("<title>Monthly trend</title>", month_with_target)
+            self.assertIn("week-pace", month_with_target)
+            self.assertIn("£45.00 / £443.00 monthly target", month_with_target)
+
+            year_with_target = web.dashboard("year", today.isoformat())
+            self.assertNotIn("week-pace", year_with_target)
+
     def test_detect_recurring_payments(self) -> None:
         today = date(2026, 12, 26)
         # Consistent monthly subscription with a recent price bump (£10.99 -> £11.99)
