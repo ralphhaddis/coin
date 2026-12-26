@@ -24,7 +24,12 @@ from urllib.parse import parse_qs, urlencode, urlparse
 import bank_sync_core
 from classifier_service import MODEL_NAME, TrainingDataUnavailableError, predict_many, train_from_database
 import enable_banking
-from import_natwest import apply_merchant_training_matches, money
+from import_natwest import (
+    AUTO_APPROVE_CONFIDENCE,
+    apply_high_confidence_model_matches,
+    apply_merchant_training_matches,
+    money,
+)
 from review_clustering import (
     review_group_compatible,
     review_group_key,
@@ -37,6 +42,7 @@ from review_clustering import (
 import synci_sync
 from review_model_errors import classify_holdout, record_label, undo_label
 from review_transactions import add_or_update_training_example, apply_exact_training_matches, save_choice
+import spending_alerts
 from watcher import ACTIVITY, ARCHIVED, INBOX, REJECTED, scan_once, start_watcher
 
 
@@ -320,6 +326,13 @@ def categories(connection: sqlite3.Connection) -> list[sqlite3.Row]:
     return connection.execute("SELECT category_id,name,kind FROM categories WHERE name<>'Uncategorised' ORDER BY kind,name").fetchall()
 
 
+def _asset_url(route: str, path: Path) -> str:
+    try:
+        return f"{route}?v={int(path.stat().st_mtime)}"
+    except OSError:
+        return route
+
+
 def shell(title: str, active: str, body: str, notice: str = "", *, bank_status: dict[str, object] | None = None) -> str:
     nav = [("/", "Overview", "home"), ("/transactions", "Transactions", "transactions"),
            ("/review", "Review", "review"), ("/imports", "Imports", "imports"),
@@ -367,7 +380,10 @@ def shell(title: str, active: str, body: str, notice: str = "", *, bank_status: 
             ind_label = "bank: ready"
         indicator_html = f'<a class="{ind_cls}" href="/imports"><i></i>{esc(ind_label)}</a>'
 
-    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(title)} · Coin</title><link rel="icon" type="image/png" href="/app-icon.png"><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head><body>
+    icon_url = _asset_url("/app-icon.png", ROOT / "public" / "app-icon.png")
+    css_url = _asset_url("/style.css", ROOT / "src" / "style.css")
+    js_url = _asset_url("/app.js", ROOT / "src" / "app.js")
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(title)} · Coin</title><link rel="icon" type="image/png" href="{icon_url}"><link rel="stylesheet" href="{css_url}"><script src="{js_url}" defer></script></head><body>
       <header class="mast"><a class="brand" href="/">Coin<span class="brand-dot" aria-hidden="true"></span></a><nav data-main-nav>{links}<span class="nav-indicator" data-nav-indicator aria-hidden="true"></span></nav><div class="mast-status">{indicator_html}</div></header>
       <main class="main">{alerts_html}{notice_html}{body}</main>
       </body></html>"""
@@ -418,6 +434,101 @@ def _resolve_period(period: str, anchor_text: str, *, default_period: str = "mon
     return period, anchor, bounds, range_label
 
 
+def _shift_month(year: int, month: int, delta: int) -> tuple[int, int]:
+    total = (year * 12 + (month - 1)) + delta
+    return total // 12, (total % 12) + 1
+
+
+def _spending_trend_series(connection: sqlite3.Connection, period: str, anchor: date) -> list[dict[str, object]]:
+    """Return chronological spending buckets with per-category totals for a minimal sparkline."""
+    buckets: list[tuple[str, str, str]] = []
+    today = date.today()
+    if period == "week":
+        week_start = anchor - timedelta(days=anchor.weekday())
+        for offset in range(-5, 1):
+            ws = week_start + timedelta(days=offset * 7)
+            we = ws + timedelta(days=6)
+            buckets.append((ws.strftime("%d %b"), ws.isoformat(), we.isoformat()))
+    elif period == "year":
+        last_month = today.month if anchor.year == today.year else 12
+        for m in range(1, last_month + 1):
+            ms = date(anchor.year, m, 1)
+            me = (ms.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+            buckets.append((ms.strftime("%b"), ms.isoformat(), me.isoformat()))
+    elif period == "all":
+        for offset in range(-11, 1):
+            y, m = _shift_month(today.year, today.month, offset)
+            ms = date(y, m, 1)
+            me = (ms.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+            buckets.append((ms.strftime("%b %y"), ms.isoformat(), me.isoformat()))
+    else:
+        for offset in range(-5, 1):
+            y, m = _shift_month(anchor.year, anchor.month, offset)
+            ms = date(y, m, 1)
+            me = (ms.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+            buckets.append((ms.strftime("%b"), ms.isoformat(), me.isoformat()))
+
+    if not buckets:
+        return []
+    range_start, range_end = buckets[0][1], buckets[-1][2]
+    rows = connection.execute(
+        """SELECT t.transaction_date, t.category_id, COALESCE(-t.amount_pence, 0) AS amt
+           FROM transactions t JOIN categories c ON c.category_id=t.category_id
+           WHERE c.kind='spending' AND t.amount_pence<0 AND t.review_required=0
+             AND t.transaction_date BETWEEN ? AND ?""",
+        (range_start, range_end),
+    ).fetchall()
+
+    totals = [0 for _ in buckets]
+    by_cats: list[dict[str, int]] = [{} for _ in buckets]
+    for r in rows:
+        dt = r["transaction_date"]
+        amt = int(r["amt"])
+        cat_key = str(r["category_id"])
+        for idx, (_lbl, bs, be) in enumerate(buckets):
+            if bs <= dt <= be:
+                totals[idx] += amt
+                by_cats[idx][cat_key] = by_cats[idx].get(cat_key, 0) + amt
+                break
+
+    return [
+        {"label": buckets[idx][0], "total": totals[idx], "by_cat": by_cats[idx]}
+        for idx in range(len(buckets))
+    ]
+
+
+def _sparkline_svg(series: list[dict[str, object]], period: str = "month") -> str:
+    if len(series) < 2:
+        return ""
+    values = [int(item["total"]) for item in series]
+    min_v, max_v = min(values), max(values)
+    span = (max_v - min_v) or 1
+    w, h, pad_x, pad_y = 112.0, 28.0, 3.0, 4.0
+    step = (w - 2 * pad_x) / (len(values) - 1)
+    coords = []
+    for idx, val in enumerate(values):
+        x = pad_x + idx * step
+        y = pad_y + (1.0 - (val - min_v) / span) * (h - 2 * pad_y)
+        coords.append((x, y))
+    points = " ".join(f"{x:.1f},{y:.1f}" for x, y in coords)
+    last_x, last_y = coords[-1]
+    trend_labels = {
+        "week": "Weekly trend",
+        "month": "Monthly trend",
+        "year": "Yearly trend",
+    }
+    trend_label = trend_labels.get(period, "Spending trend")
+    payload = esc(json.dumps(series, separators=(",", ":")))
+    return (
+        f'<svg class="spend-sparkline" viewBox="0 0 112 28" width="112" height="28" '
+        f'role="img" aria-label="{esc(trend_label)}" data-trend-series="{payload}">'
+        f'<title>{esc(trend_label)}</title>'
+        f'<polyline class="sparkline-line" data-sparkline-line points="{points}"/>'
+        f'<circle class="sparkline-dot" data-sparkline-dot cx="{last_x:.1f}" cy="{last_y:.1f}" r="2.5"/>'
+        f'</svg>'
+    )
+
+
 def dashboard(period: str = "month", anchor_text: str = "") -> str:
     today = date.today()
     period, anchor, bounds, range_label = _resolve_period(period, anchor_text, default_period="month")
@@ -443,6 +554,8 @@ def dashboard(period: str = "month", anchor_text: str = "") -> str:
                JOIN accounts a ON a.account_id=t.account_id WHERE 1=1 {date_clause}
                ORDER BY t.transaction_date DESC,t.transaction_id DESC LIMIT 8""", date_params
         ).fetchall()
+        trend_series = _spending_trend_series(connection, period, anchor)
+        alert_settings = spending_alerts.get_settings(connection) if period == "week" else None
         imports = connection.execute("SELECT COUNT(*) FROM imports").fetchone()[0]
     max_total = max([row["total"] for row in breakdown], default=1) or 1
     bars = "".join(
@@ -471,6 +584,22 @@ def dashboard(period: str = "month", anchor_text: str = "") -> str:
         previous_link = '<span class="range-arrow range-arrow-placeholder" aria-hidden="true"></span>'
         next_link = '<span class="range-arrow range-arrow-placeholder" aria-hidden="true"></span>'
     review_href = "/review" if period == "all" else f"/review?period={period}&amp;date={anchor.isoformat()}"
+    transactions_href = "/transactions" if bounds is None else f"/transactions?from={bounds[0]}&amp;to={bounds[1]}"
+    sparkline_html = _sparkline_svg(trend_series, period)
+    week_pace_html = ""
+    if period == "week" and alert_settings:
+        target_pence = alert_settings.get("weekly_target_pence")
+        if isinstance(target_pence, int) and target_pence > 0:
+            excluded_cats = set(alert_settings.get("excluded_categories") or [])
+            eligible_spend = sum(int(r["total"]) for r in breakdown if str(r["name"]) not in excluded_cats)
+            pace_pct = min(100, int(round(100.0 * eligible_spend / target_pence)))
+            over_cls = " is-over" if eligible_spend > target_pence else ""
+            week_pace_html = (
+                f'<div class="week-pace">'
+                f'<div class="week-pace-track"><span class="week-pace-fill{over_cls}" style="width:{pace_pct}%"></span></div>'
+                f'<small class="week-pace-meta">{esc(f"{money(eligible_spend)} / {money(target_pence)} weekly target")}</small>'
+                f'</div>'
+            )
     date_form = (
         '<form class="range-date-form range-date-placeholder" aria-hidden="true"><input type="date" tabindex="-1"><button type="button" tabindex="-1">Go</button></form>'
         if period == "all"
@@ -478,9 +607,9 @@ def dashboard(period: str = "month", anchor_text: str = "") -> str:
     )
     tr = "".join(f'<tr><td>{esc(r["transaction_date"])}</td><td class="merchant">{esc(r["raw_description"])}</td><td>{esc(r["account_name"])}</td><td>{category_tag(r["category"] or "Uncategorised")}</td><td class="amount {"negative" if r["amount_pence"]<0 else "positive"}">{money_number(r["amount_pence"])}</td></tr>' for r in recent)
     body = f"""<div class="page-head"><h1>Overview</h1><div class="range-tools"><div class="segmented">{periods}</div><div class="range-picker">{previous_link}<strong>{range_label}</strong>{next_link}{date_form}</div></div></div>
-      <section class="stats overview-stats"><div class="total-spending"><small data-total-spending-label data-base-label="Total spending · {esc(range_label)}">Total spending · {esc(range_label)}</small><strong data-total-spending-value data-base-total-pence="{stats["spend"]}">{money(stats["spend"])}</strong></div><div><small>To review</small><strong><a href="{review_href}" data-spa-link>{stats["pending"] or 0}</a></strong></div></section>
-      <section class="panel"><div class="panel-head"><h2>Categories</h2><a href="/transactions">All transactions →</a></div>{bars}</section>
-      <section class="panel"><div class="panel-head"><h2>Recent</h2><a href="/transactions">Browse →</a></div><div class="table-wrap"><table><thead><tr><th>Date</th><th>Description</th><th>Account</th><th>Category</th><th class="right">Amount (£)</th></tr></thead><tbody>{tr or '<tr><td colspan="5" class="empty">No transactions</td></tr>'}</tbody></table></div></section>"""
+      <section class="stats overview-stats"><div class="total-spending"><small data-total-spending-label data-base-label="Total spending · {esc(range_label)}">Total spending · {esc(range_label)}</small><div class="total-spending-row"><strong data-total-spending-value data-base-total-pence="{stats["spend"]}">{money(stats["spend"])}</strong>{sparkline_html}</div>{week_pace_html}</div><div><small>To review</small><strong><a href="{review_href}" data-spa-link>{stats["pending"] or 0}</a></strong></div></section>
+      <section class="panel"><div class="panel-head"><h2>Categories</h2><a href="{transactions_href}" data-spa-link>All transactions →</a></div>{bars}</section>
+      <section class="panel"><div class="panel-head"><h2>Recent</h2><a href="{transactions_href}" data-spa-link>Browse →</a></div><div class="table-wrap"><table><thead><tr><th>Date</th><th>Description</th><th>Account</th><th>Category</th><th class="right">Amount (£)</th></tr></thead><tbody>{tr or '<tr><td colspan="5" class="empty">No transactions</td></tr>'}</tbody></table></div></section>"""
     return shell("Overview", "home", body)
 
 
@@ -521,10 +650,28 @@ def _optional_int(raw: str) -> int | None:
         return None
 
 
+def _optional_iso_date(raw: str) -> str:
+    value = (raw or "").strip()
+    if not value:
+        return ""
+    try:
+        return date.fromisoformat(value).isoformat()
+    except ValueError:
+        return ""
+
+
 def transaction_page(params: dict[str, list[str]], notice: str = "") -> str:
     search = (params.get("q") or [""])[0].strip()
     category_id = _optional_int((params.get("category") or [""])[0].strip())
     account_id = _optional_int((params.get("account") or [""])[0].strip())
+    date_from = _optional_iso_date((params.get("from") or [""])[0])
+    date_to = _optional_iso_date((params.get("to") or [""])[0])
+    if not date_from and not date_to:
+        period_param = (params.get("period") or [""])[0].strip()
+        if period_param in {"week", "month", "year"}:
+            _p, _a, p_bounds, _lbl = _resolve_period(period_param, (params.get("date") or [""])[0])
+            if p_bounds is not None:
+                date_from, date_to = p_bounds
     parsed_page = _optional_int((params.get("page") or ["1"])[0].strip())
     page = max(1, parsed_page if parsed_page is not None else 1)
     where, values = [], []
@@ -535,6 +682,10 @@ def transaction_page(params: dict[str, list[str]], notice: str = "") -> str:
         where.append("t.category_id=?"); values.append(category_id)
     if account_id is not None:
         where.append("t.account_id=?"); values.append(account_id)
+    if date_from:
+        where.append("t.transaction_date>=?"); values.append(date_from)
+    if date_to:
+        where.append("t.transaction_date<=?"); values.append(date_to)
     clause = " WHERE " + " AND ".join(where) if where else ""
     with db() as connection:
         cats, accounts = categories(connection), connection.execute("SELECT account_id,account_name FROM accounts ORDER BY account_name").fetchall()
@@ -551,7 +702,15 @@ def transaction_page(params: dict[str, list[str]], notice: str = "") -> str:
         cats, category_id, empty_option="All categories"
     )
     acc_options = '<option value="">All accounts</option>' + "".join(f'<option value="{a["account_id"]}" {"selected" if account_id==a["account_id"] else ""}>{esc(a["account_name"])}</option>' for a in accounts)
-    return_params = {k: v[0] for k, v in params.items() if k in {"q", "category", "account", "page"} and v and v[0]}
+    base: dict[str, object] = {}
+    if search: base["q"] = search
+    if category_id is not None: base["category"] = str(category_id)
+    if account_id is not None: base["account"] = str(account_id)
+    if date_from: base["from"] = date_from
+    if date_to: base["to"] = date_to
+    return_params = dict(base)
+    if page > 1:
+        return_params["page"] = str(page)
     return_to = "/transactions" + ("?" + urlencode(return_params) if return_params else "")
     rows_html = []
     for r in rows:
@@ -560,11 +719,10 @@ def transaction_page(params: dict[str, list[str]], notice: str = "") -> str:
         editor = category_edit_form(r["transaction_id"], selector, return_to, button_class="tiny-button")
         rows_html.append(f'''<tr data-transaction-row="{r["transaction_id"]}"><td>{esc(r["transaction_date"])}</td><td class="merchant">{esc(r["raw_description"])}</td><td>{esc(r["account_name"])}</td><td class="tx-status"><span class="pill {"pill-warn" if r["review_required"] else ""}">{esc(state)}</span></td><td class="amount {"negative" if r["amount_pence"]<0 else "positive"}">{money_number(r["amount_pence"])}</td><td>{editor}</td></tr>''')
     pages = max(1, (total+PAGE_SIZE-1)//PAGE_SIZE)
-    base = {k:v[0] for k,v in params.items() if k in {"q","category","account"} and v and v[0]}
     previous = f'<a class="button button-quiet" href="/transactions?{urlencode(base|{"page":page-1})}">← Previous</a>' if page>1 else ""
     next_link = f'<a class="button button-quiet" href="/transactions?{urlencode(base|{"page":page+1})}">Next →</a>' if page<pages else ""
     body = f'''<div class="page-head"><h1>Transactions <small>/{total}</small></h1><form method="post" action="/reclassify"><button class="button" type="submit">Reclassify pending</button></form></div>
-      <section class="panel filter-panel"><form class="filters" method="get"><input name="q" value="{esc(search)}" placeholder="Search" aria-label="Search transactions"><select class="category-select" name="category" aria-label="Filter by category">{cat_options}</select><select name="account" aria-label="Filter by account">{acc_options}</select><button class="button" type="submit">Filter</button><a class="button" href="/transactions">Reset</a></form></section>
+      <section class="panel filter-panel"><form class="filters" method="get"><input name="q" value="{esc(search)}" placeholder="Search" aria-label="Search transactions"><input type="date" name="from" value="{esc(date_from)}" aria-label="From date"><input type="date" name="to" value="{esc(date_to)}" aria-label="To date"><select class="category-select" name="category" aria-label="Filter by category">{cat_options}</select><select name="account" aria-label="Filter by account">{acc_options}</select><button class="button" type="submit">Filter</button><a class="button" href="/transactions">Reset</a></form></section>
       <section class="panel"><div class="table-wrap"><table class="wide"><thead><tr><th>Date</th><th>Description</th><th>Account</th><th>Status</th><th class="right">Amount (£)</th><th>Category</th></tr></thead><tbody>{''.join(rows_html) or '<tr><td colspan="6" class="empty">No results</td></tr>'}</tbody></table></div><div class="pager"><span>{page}/{pages}</span>{previous}{next_link}</div></section>'''
     return shell("Transactions", "transactions", body, notice)
 
@@ -694,12 +852,14 @@ def review_page(notice: str = "", period: str = "all", anchor_text: str = "") ->
     individual_html = ''.join(individual_rows) or f'<tr><td colspan="5" class="empty">{empty_indiv_msg}</td></tr>'
     if filtered:
         count_suffix = f"/{len(rows)} waiting · {esc(range_label)}"
+        suffix_attr = f' data-suffix=" · {esc(range_label)}"'
         show_all_label = f"Show all ({total_pending})" if total_pending != len(rows) else "Show all"
         header_action = f'<a class="button" href="/review" data-spa-link>{show_all_label}</a>'
     else:
         count_suffix = f"/{len(rows)} waiting"
+        suffix_attr = ""
         header_action = ""
-    body = f'''<div class="page-head"><h1>Review <small id="review-count" data-pending-count="{len(rows)}">{count_suffix}</small></h1>{header_action}</div><section class="panel review-groups"><div class="panel-head"><h2>Grouped</h2></div><div class="review-group-list">{group_html}</div></section><section class="panel individual-review"><div class="panel-head"><h2>Individual</h2></div><div class="table-wrap"><table class="wide"><thead><tr><th>Date</th><th>Account</th><th>Description</th><th class="right">Amount (£)</th><th>Category</th></tr></thead><tbody>{individual_html}</tbody></table></div></section>'''
+    body = f'''<div class="page-head"><h1>Review <small id="review-count" data-pending-count="{len(rows)}"{suffix_attr}>{count_suffix}</small></h1>{header_action}</div><section class="panel review-groups"><div class="panel-head"><h2>Grouped</h2></div><div class="review-group-list">{group_html}</div></section><section class="panel individual-review"><div class="panel-head"><h2>Individual</h2></div><div class="table-wrap"><table class="wide"><thead><tr><th>Date</th><th>Account</th><th>Description</th><th class="right">Amount (£)</th><th>Category</th></tr></thead><tbody>{individual_html}</tbody></table></div></section>'''
     return shell("Review queue", "review", body, notice)
 
 
@@ -817,7 +977,71 @@ def tools_page(notice: str = "") -> str:
         training_count = connection.execute("SELECT COUNT(*) FROM training_examples").fetchone()[0]
         manual_count = connection.execute("SELECT COUNT(*) FROM training_examples WHERE label_origin='manual'").fetchone()[0]
         pending_count = connection.execute("SELECT COUNT(*) FROM transactions WHERE review_required=1 OR category_id IS NULL").fetchone()[0]
-    body = f'''<div class="page-head"><h1>Tools</h1></div><section class="panel tool-list"><div><b>Reclassify pending</b><small>{pending_count} rows · model uses {training_count} examples</small></div><form method="post" action="/reclassify"><button class="button" type="submit">Run</button></form></section><section class="panel tool-list"><div><b>Evaluate model</b><small>Chronological holdout report</small></div><form method="post" action="/evaluate"><button class="button" type="submit">Run</button></form></section><section class="panel tool-list"><div><b>Model errors</b><small>Review holdout misclassifications</small></div><a class="button" href="/model-errors">Open</a></section><section class="panel tool-list"><div><b>Training data</b><small>{manual_count} manually reviewed · {training_count} total</small></div><a class="button" href="/training">Browse</a></section>'''
+        alert_settings = spending_alerts.get_settings(connection)
+        recurring = spending_alerts.detect_recurring_payments(connection)
+        spending_cats = [
+            str(r["name"])
+            for r in connection.execute(
+                "SELECT name FROM categories WHERE kind='spending' AND name<>'Uncategorised' ORDER BY name"
+            ).fetchall()
+        ]
+    target_pence = alert_settings.get("weekly_target_pence")
+    target_value = f"{target_pence / 100:.2f}" if isinstance(target_pence, int) and target_pence > 0 else ""
+    excluded_set = set(alert_settings.get("excluded_categories") or [])
+    excluded_boxes = "".join(
+        f'<label class="alert-chip"><input type="checkbox" name="excluded" value="{esc(name)}" '
+        f'{"checked" if name in excluded_set else ""}><span>{esc(name)}</span></label>'
+        for name in spending_cats
+    )
+    enabled_checked = " checked" if alert_settings.get("enabled") else ""
+    apple_checked = " checked" if alert_settings.get("use_apple_model") else ""
+    alerts_panel = (
+        '<section class="panel spending-alerts-panel">'
+        '<div class="panel-head"><h2>Spending alerts</h2>'
+        '<button class="button" type="button" data-spending-alerts-preview>Preview this week</button></div>'
+        '<form class="alerts-form" method="post" action="/spending-alerts/settings">'
+        '<div class="alerts-row">'
+        f'<label class="alerts-field"><span>Weekly target (£)</span>'
+        f'<input type="number" name="weekly_target" min="1" step="0.01" value="{esc(target_value)}" placeholder="Optional"></label>'
+        f'<label class="alerts-check"><input type="checkbox" name="enabled" value="1"{enabled_checked}><span>Evening notifications</span></label>'
+        f'<label class="alerts-check"><input type="checkbox" name="use_apple_model" value="1"{apple_checked}><span>Apple on-device phrasing</span></label>'
+        '<button class="button" type="submit">Save</button>'
+        '</div>'
+        f'<div class="alerts-excluded"><small>Exclude fixed categories</small><div class="alert-chips">{excluded_boxes}</div></div>'
+        '</form>'
+        '<div class="alerts-preview" data-spending-alerts-output hidden></div>'
+        '</section>'
+    )
+    recurring_monthly_total = sum(int(item["amount_pence"]) for item in recurring)
+    if recurring:
+        rec_row_parts = []
+        for item in recurring:
+            delta_pence = int(item["delta_pence"])
+            delta_html = ""
+            if delta_pence:
+                sign = "+" if delta_pence > 0 else "−"
+                delta_html = f' <small class="recurring-delta">{sign}{money(abs(delta_pence))}</small>'
+            rec_row_parts.append(
+                f'<tr><td class="merchant">{esc(item["merchant"])}</td>'
+                f'<td>{category_tag(str(item["category"]))}</td>'
+                f'<td>{esc(item["last_date"])}</td>'
+                f'<td class="amount">{money_number(-int(item["amount_pence"]))}{delta_html}</td></tr>'
+            )
+        rec_rows = "".join(rec_row_parts)
+        recurring_body = (
+            '<div class="table-wrap"><table>'
+            '<thead><tr><th>Merchant</th><th>Category</th><th>Last</th><th class="right">Amount (£)</th></tr></thead>'
+            f'<tbody>{rec_rows}</tbody></table></div>'
+        )
+    else:
+        recurring_body = '<p class="empty">No recurring monthly payments detected yet.</p>'
+    recurring_panel = (
+        '<details class="panel recurring-panel">'
+        f'<summary><span>Recurring payments</span><small>{len(recurring)} detected · {money(recurring_monthly_total)}/mo</small></summary>'
+        f'{recurring_body}'
+        '</details>'
+    )
+    body = f'''<div class="page-head"><h1>Tools</h1></div>{alerts_panel}{recurring_panel}<section class="panel tool-list"><div><b>Reclassify pending</b><small>{pending_count} rows · model uses {training_count} examples</small></div><form method="post" action="/reclassify"><button class="button" type="submit">Run</button></form></section><section class="panel tool-list"><div><b>Evaluate model</b><small>Chronological holdout report</small></div><form method="post" action="/evaluate"><button class="button" type="submit">Run</button></form></section><section class="panel tool-list"><div><b>Model errors</b><small>Review holdout misclassifications</small></div><a class="button" href="/model-errors">Open</a></section><section class="panel tool-list"><div><b>Training data</b><small>{manual_count} manually reviewed · {training_count} total</small></div><a class="button" href="/training">Browse</a></section>'''
     return shell("Tools", "tools", body, notice)
 
 
@@ -1029,9 +1253,15 @@ class Handler(BaseHTTPRequestHandler):
             with db() as connection:
                 exact_matches = apply_exact_training_matches(connection)
                 merchant_matches = apply_merchant_training_matches(connection)
+                auto_matches = apply_high_confidence_model_matches(connection)
                 signature = _review_cache_signature(connection)
-            count = exact_matches + merchant_matches
-            notice = f"Automatically matched {count} transaction(s) to reviewed training data." if count else ""
+            count = exact_matches + merchant_matches + auto_matches
+            parts = []
+            if exact_matches + merchant_matches:
+                parts.append(f"{exact_matches + merchant_matches} matched training data")
+            if auto_matches:
+                parts.append(f"{auto_matches} auto-categorised (≥{int(AUTO_APPROVE_CONFIDENCE * 100)}%)")
+            notice = ("Automatically resolved " + ", ".join(parts) + ".") if parts else ""
             if period == "all":
                 global _review_page_cache_signature, _review_page_cache_html
                 with _review_page_cache_lock:
@@ -1121,6 +1351,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(shell("Evaluation", "tools", body))
             elif parsed.path == "/model-errors":
                 self._save_error(form)
+            elif parsed.path == "/spending-alerts/settings":
+                self._save_spending_alert_settings(form)
+            elif parsed.path == "/spending-alerts/preview":
+                result = spending_alerts.evaluate_and_notify(DATABASE, dry_run=True)
+                self.respond(json.dumps(result), content_type="application/json; charset=utf-8")
             elif parsed.path == "/undo-error-decision":
                 self._undo_error_decision(form)
             else:
@@ -1131,6 +1366,29 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), 500, "application/json; charset=utf-8")
                 return
             self.respond(shell("Action failed", "", f'<section class="panel"><div class="eyebrow">COULD NOT COMPLETE ACTION</div><h1>Please try again</h1><p>{esc(type(exc).__name__)}: {esc(exc)}</p><a href="/">Return to overview</a></section>'), 500)
+
+    def _save_spending_alert_settings(self, form: dict[str, list[str]]) -> None:
+        raw_target = (form.get("weekly_target") or [""])[0].strip().replace("£", "").replace(",", "")
+        weekly_target_pence: int | None = None
+        if raw_target:
+            try:
+                parsed = float(raw_target)
+            except ValueError:
+                parsed = 0.0
+            if parsed > 0:
+                weekly_target_pence = int(round(parsed * 100))
+        enabled = "enabled" in form
+        use_apple_model = "use_apple_model" in form
+        excluded = [str(item).strip() for item in (form.get("excluded") or []) if str(item).strip()]
+        with db() as connection:
+            spending_alerts.save_settings(
+                connection,
+                enabled=enabled,
+                weekly_target_pence=weekly_target_pence,
+                excluded_categories=excluded,
+                use_apple_model=use_apple_model,
+            )
+        self.respond(tools_page("Spending alert settings saved."))
 
     def _categorize(self, form: dict[str, list[str]]) -> None:
         transaction_id = int(form["transaction_id"][0])
@@ -1248,12 +1506,16 @@ class Handler(BaseHTTPRequestHandler):
                 cat_ids = {name: category_id for name, category_id in connection.execute("SELECT name,category_id FROM categories")}
                 predictions = predict_many(model, [(r["raw_description"], r["amount_pence"]) for r in rows])
                 suggestions = list(zip(predictions, (r["transaction_id"] for r in rows)))
+                auto_approved = sum(1 for pred, _tx_id in suggestions if pred[1] >= AUTO_APPROVE_CONFIDENCE)
                 connection.execute("BEGIN IMMEDIATE")
-                connection.executemany("""UPDATE transactions SET category_id=?,category_source='model',review_required=1,
+                connection.executemany("""UPDATE transactions SET category_id=?,category_source='model',review_required=?,
                     classification_confidence=?,classification_model=? WHERE transaction_id=?""",
-                    [(cat_ids[pred[0]], pred[1], MODEL_NAME, transaction_id) for pred,transaction_id in suggestions])
+                    [(cat_ids[pred[0]], 0 if pred[1] >= AUTO_APPROVE_CONFIDENCE else 1, pred[1], MODEL_NAME, transaction_id) for pred, transaction_id in suggestions])
                 connection.commit()
-                training_notice = " Model suggestions remain in the review queue."
+                training_notice = (
+                    f" Auto-categorised {auto_approved} high-confidence row(s) (≥{int(AUTO_APPROVE_CONFIDENCE * 100)}%)."
+                    if auto_approved else " Model suggestions remain in the review queue."
+                )
         lookup_count = exact_matches + merchant_matches
         lookup_notice = f" Matched {lookup_count} transaction(s) to reviewed training data." if lookup_count else ""
         self.respond(review_page(f"Refreshed {len(suggestions)} pending model suggestions.{lookup_notice}{training_notice}"))

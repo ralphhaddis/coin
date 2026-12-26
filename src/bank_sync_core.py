@@ -542,6 +542,45 @@ def create_db_backup(database: Path, label: str = "sync", keep: int = 10) -> Pat
     return dest_path
 
 
+def maybe_create_weekly_backup(database: Path, *, now: datetime | None = None, keep: int = 7) -> Path | None:
+    """Create a rotating weekly SQLite backup in data/backups/ if none exists within the last 7 days."""
+    if not database.is_file():
+        return None
+    backup_dir = database.parent / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        try:
+            os.chmod(backup_dir, 0o700)
+        except OSError:
+            pass
+    now_dt = now or utc_now()
+    existing = sorted(backup_dir.glob("coin.weekly-*.sqlite"))
+    if existing:
+        newest_mtime = max(path.stat().st_mtime for path in existing)
+        if (now_dt.timestamp() - newest_mtime) < 7 * 86400:
+            return None
+    dest_path = backup_dir / f"coin.weekly-{utc_now_stamp(now_dt)}.sqlite"
+    src = sqlite3.connect(database, timeout=15)
+    dst = sqlite3.connect(dest_path)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    if os.name == "posix":
+        try:
+            os.chmod(dest_path, 0o600)
+        except OSError:
+            pass
+    backups = sorted(backup_dir.glob("coin.weekly-*.sqlite"))
+    for stale in backups[:-keep]:
+        try:
+            stale.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return dest_path
+
+
 def rollback_import(
     database: Path,
     import_id: int | None = None,

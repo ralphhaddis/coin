@@ -251,6 +251,28 @@ def apply_merchant_training_matches(connection: sqlite3.Connection) -> int:
     return len(resolved)
 
 
+AUTO_APPROVE_CONFIDENCE = 0.90
+
+
+def apply_high_confidence_model_matches(
+    connection: sqlite3.Connection,
+    threshold: float = AUTO_APPROVE_CONFIDENCE,
+) -> int:
+    """Auto-approve pending model-categorised rows at or above the confidence threshold."""
+    cursor = connection.execute(
+        """UPDATE transactions
+           SET review_required = 0
+           WHERE review_required = 1
+             AND category_source = 'model'
+             AND category_id IS NOT NULL
+             AND classification_confidence IS NOT NULL
+             AND classification_confidence >= ?""",
+        (threshold,),
+    )
+    connection.commit()
+    return int(cursor.rowcount or 0)
+
+
 def training_lookup(
     connection: sqlite3.Connection,
     transaction: Transaction,
@@ -658,6 +680,13 @@ def commit_import(
             category_id, match_state = training_lookup(connection, transaction, merchant_lookup)
             has_training_match = match_state in ("hit", "merchant_hit")
             is_transfer = transaction.source_row_number in transfer_rows
+            suggestion = suggestions.get(transaction.source_row_number) if suggestions else None
+            auto_approved_model = (
+                not is_transfer
+                and not has_training_match
+                and suggestion is not None
+                and suggestion[1] >= AUTO_APPROVE_CONFIDENCE
+            )
             tx_cursor = connection.execute(
                 """INSERT INTO transactions (
                        account_id, import_id, source_row_number, transaction_date,
@@ -675,15 +704,15 @@ def commit_import(
                     transaction.amount_pence,
                     transaction.balance_pence,
                     transfer_category_id if is_transfer else category_id if has_training_match else (
-                        suggestions.get(transaction.source_row_number, (None, None))[0] if suggestions else None
+                        suggestion[0] if suggestion is not None else None
                     ),
                     "rule" if is_transfer else "training_lookup" if has_training_match else (
-                        "model" if suggestions and transaction.source_row_number in suggestions else "unreviewed"
+                        "model" if suggestion is not None else "unreviewed"
                     ),
-                    0 if is_transfer or has_training_match else 1,
-                    None if is_transfer or has_training_match or not suggestions or transaction.source_row_number not in suggestions
-                    else suggestions[transaction.source_row_number][1],
-                    None if is_transfer or has_training_match or not suggestions or transaction.source_row_number not in suggestions
+                    0 if is_transfer or has_training_match or auto_approved_model else 1,
+                    None if is_transfer or has_training_match or suggestion is None
+                    else suggestion[1],
+                    None if is_transfer or has_training_match or suggestion is None
                     else model_name,
                 ),
             )

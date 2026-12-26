@@ -457,6 +457,53 @@ class EnableBankingTestCase(unittest.TestCase):
             self.assertIn("LAST MONTH PENDING", all_html)
             self.assertNotIn("Show all (", all_html)
 
+    def test_auto_approve_sparkline_cache_bust_and_transactions_date_filter(self) -> None:
+        today = date.today()
+        today_str = today.isoformat()
+        last_month_str = (today.replace(day=1) - timedelta(days=1)).isoformat()
+        with mock.patch.object(web, "DATABASE", self.db_path), \
+             mock.patch.object(eb, "STATE_FILE", self.root / "no-eb.json"), \
+             mock.patch.object(web.synci_sync, "CONFIG_FILE", self.root / "no-synci.json"):
+            with web.db() as conn:
+                groc_id = conn.execute("SELECT category_id FROM categories WHERE name='Groceries'").fetchone()[0]
+                util_id = conn.execute("SELECT category_id FROM categories WHERE name='Utilities'").fetchone()[0]
+
+            # commit_import auto-approves >= 0.90 and leaves < 0.90 pending
+            tx_hi = nw.Transaction(1, today_str, "DEB", "HIGH CONF STORE", -1500, 90000, "Select", "12345678")
+            tx_lo = nw.Transaction(2, last_month_str, "DEB", "LOW CONF SHOP", -2200, 87800, "Select", "12345678")
+            nw.commit_import(
+                self.root / "conf.csv", self.db_path, [tx_hi, tx_lo], "sha-conf-1",
+                suggestions={1: (groc_id, 0.94), 2: (util_id, 0.61)},
+                model_name="test-model",
+            )
+            with web.db() as conn:
+                hi_row = conn.execute("SELECT review_required, category_source FROM transactions WHERE raw_description='HIGH CONF STORE'").fetchone()
+                lo_row = conn.execute("SELECT review_required, category_source FROM transactions WHERE raw_description='LOW CONF SHOP'").fetchone()
+                self.assertEqual((hi_row[0], hi_row[1]), (0, "model"))
+                self.assertEqual((lo_row[0], lo_row[1]), (1, "model"))
+
+                # Retroactive helper promotes newly elevated >= 0.90 rows only
+                conn.execute("UPDATE transactions SET classification_confidence=0.92 WHERE raw_description='LOW CONF SHOP'")
+                self.assertEqual(nw.apply_high_confidence_model_matches(conn), 1)
+                self.assertEqual(
+                    conn.execute("SELECT review_required FROM transactions WHERE raw_description='LOW CONF SHOP'").fetchone()[0],
+                    0,
+                )
+
+            # Overview renders minimal sparkline and cache-busted static asset URLs
+            ov_html = web.dashboard("month", today_str)
+            self.assertIn("spend-sparkline", ov_html)
+            self.assertIn("data-trend-series=", ov_html)
+            self.assertIn("/style.css?v=", ov_html)
+            self.assertIn("/app.js?v=", ov_html)
+            self.assertIn("/app-icon.png?v=", ov_html)
+
+            # /transactions filters by from/to date range
+            tx_html = web.transaction_page({"from": [today_str], "to": [today_str]})
+            self.assertIn("HIGH CONF STORE", tx_html)
+            self.assertNotIn("LOW CONF SHOP", tx_html)
+            self.assertIn(f'name="from" value="{today_str}"', tx_html)
+
 
 if __name__ == "__main__":
     unittest.main()

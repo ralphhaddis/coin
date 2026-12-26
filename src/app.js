@@ -47,7 +47,8 @@
     if (!counter) return;
     const count = Math.max(0, Number(counter.dataset.pendingCount || 0) + change);
     counter.dataset.pendingCount = String(count);
-    counter.textContent = `/${count} waiting`;
+    const suffix = counter.dataset.suffix || "";
+    counter.textContent = `/${count} waiting${suffix}`;
   }
 
   const clearBankSyncPoll = () => {
@@ -480,6 +481,43 @@
     }
   });
 
+  document.addEventListener("keydown", async (event) => {
+    if (location.pathname !== "/review" || event.key !== "Enter") return;
+    if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target || target.closest("button, a")) return;
+
+    const categoryForm = target.closest("[data-category-form]");
+    if (categoryForm instanceof HTMLFormElement) {
+      const select = categoryForm.querySelector("select[name='category_id']");
+      if (!select?.value) return;
+      event.preventDefault();
+      const allSelects = Array.from(document.querySelectorAll("[data-category-form] select[name='category_id']"));
+      const idx = allSelects.indexOf(select);
+      const nextSelect = idx >= 0 ? allSelects[idx + 1] : null;
+      const saved = await saveCategoryForm(categoryForm);
+      if (saved && nextSelect?.isConnected) nextSelect.focus();
+      return;
+    }
+
+    const groupForm = target.closest("[data-group-row-form]");
+    if (groupForm instanceof HTMLFormElement) {
+      const acceptButton = groupForm.querySelector("[data-group-action='accept']");
+      if (!acceptButton) return;
+      event.preventDefault();
+      const select = groupForm.querySelector("select[name='category_id']");
+      const allSelects = Array.from(document.querySelectorAll("[data-group-row-form] select[name='category_id']"));
+      const idx = select ? allSelects.indexOf(select) : -1;
+      const nextSelect = idx >= 0 ? allSelects[idx + 1] : null;
+      acceptButton.click();
+      if (nextSelect) {
+        window.setTimeout(() => {
+          if (nextSelect.isConnected) nextSelect.focus();
+        }, 80);
+      }
+    }
+  });
+
   const saveCategoryForm = async (form) => {
     const id = form.dataset.transactionId;
     const button = form.querySelector("button");
@@ -498,7 +536,21 @@
       delete pending[id];
       writePending(pending);
       if (location.pathname === "/review") {
-        void navigateTo(location.href, { push: false });
+        const row = form.closest("tr");
+        const tbody = row?.closest("tbody");
+        const finishRemoval = () => {
+          row?.remove();
+          updateReviewCount(-1);
+          if (tbody && !tbody.querySelector("tr[data-transaction-row]")) {
+            tbody.innerHTML = '<tr><td colspan="5" class="empty">No individual transactions.</td></tr>';
+          }
+        };
+        if (row && !prefersReducedMotion) {
+          row.classList.add("is-removing");
+          window.setTimeout(finishRemoval, 160);
+        } else {
+          finishRemoval();
+        }
         return true;
       }
       const row = form.closest("tr");
@@ -688,9 +740,19 @@
       });
     });
 
-    // Overview category exclusion & smooth total glide
+    // Overview category exclusion, total glide & live sparkline update
     const totalEl = root.querySelector("[data-total-spending-value]");
     const totalLabelEl = root.querySelector("[data-total-spending-label]");
+    const sparklineSvg = root.querySelector("[data-trend-series]");
+    const sparklineLine = sparklineSvg?.querySelector("[data-sparkline-line]");
+    const sparklineDot = sparklineSvg?.querySelector("[data-sparkline-dot]");
+    let trendSeries = null;
+    if (sparklineSvg?.dataset.trendSeries) {
+      try {
+        const parsed = JSON.parse(sparklineSvg.dataset.trendSeries);
+        if (Array.isArray(parsed) && parsed.length >= 2) trendSeries = parsed;
+      } catch (_) { /* Keep server-rendered sparkline. */ }
+    }
     const categoryRows = Array.from(root.querySelectorAll("[data-category-details]"));
     if (totalEl && categoryRows.length > 0) {
       const rangeKey = `${categoryRows[0].dataset.period || "month"}:${categoryRows[0].dataset.date || ""}`;
@@ -802,6 +864,33 @@
             ? `${baseLabel} · ${excludedCount} excluded`
             : baseLabel;
         }
+        if (trendSeries && sparklineLine && sparklineDot) {
+          const adjusted = trendSeries.map((item) => {
+            const byCat = item.by_cat || {};
+            let removed = 0;
+            excludedIds.forEach((exId) => {
+              removed += Number(byCat[exId] || 0);
+            });
+            return { label: item.label, total: Math.max(0, Number(item.total || 0) - removed) };
+          });
+          const values = adjusted.map((item) => item.total);
+          const minV = Math.min(...values);
+          const maxV = Math.max(...values);
+          const span = (maxV - minV) || 1;
+          const w = 112;
+          const h = 28;
+          const padX = 3;
+          const padY = 4;
+          const step = (w - 2 * padX) / (values.length - 1);
+          const coords = values.map((val, idx) => [
+            padX + idx * step,
+            padY + (1 - (val - minV) / span) * (h - 2 * padY),
+          ]);
+          sparklineLine.setAttribute("points", coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" "));
+          const [lastX, lastY] = coords[coords.length - 1];
+          sparklineDot.setAttribute("cx", lastX.toFixed(1));
+          sparklineDot.setAttribute("cy", lastY.toFixed(1));
+        }
       };
 
       const toggleCategory = (id) => {
@@ -829,6 +918,44 @@
       });
 
       applyExclusions(false);
+    }
+    const previewAlertsBtn = root.querySelector("[data-spending-alerts-preview]");
+    const previewAlertsOut = root.querySelector("[data-spending-alerts-output]");
+    if (previewAlertsBtn && previewAlertsOut) {
+      previewAlertsBtn.addEventListener("click", async () => {
+        previewAlertsBtn.disabled = true;
+        previewAlertsOut.hidden = false;
+        previewAlertsOut.innerHTML = "<small>Checking this week…</small>";
+        try {
+          const response = await fetch("/spending-alerts/preview", {
+            method: "POST",
+            headers: { "Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded" },
+            body: "",
+          });
+          const result = await response.json();
+          if (!response.ok || !result.ok) throw new Error(result.error || "Preview failed");
+          previewAlertsOut.innerHTML = "";
+          if (!result.notification) {
+            const p = document.createElement("p");
+            p.textContent = "Nothing triggered this week — Coin would stay quiet.";
+            previewAlertsOut.appendChild(p);
+          } else {
+            const title = document.createElement("strong");
+            title.textContent = result.notification.title;
+            const body = document.createElement("p");
+            body.textContent = result.notification.body;
+            const meta = document.createElement("small");
+            const others = Math.max(0, (result.signals?.length || 1) - 1);
+            const src = result.notification.narrator === "apple_on_device" ? "Apple on-device" : "Deterministic";
+            meta.textContent = `${src} · ${result.notification.signal_type.replace(/_/g, " ")}${others ? ` · +${others} lower-priority signal${others === 1 ? "" : "s"}` : ""}`;
+            previewAlertsOut.append(title, body, meta);
+          }
+        } catch (error) {
+          previewAlertsOut.textContent = `Could not preview: ${error.message}`;
+        } finally {
+          previewAlertsBtn.disabled = false;
+        }
+      });
     }
   }
 
