@@ -1,13 +1,21 @@
 (() => {
+  const prefersReducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
   const storageKey = "coin.pending-categories.v1";
+  const excludedStorageKey = "coin.excluded-categories.v1";
+  const activeDetailsAnims = new WeakMap();
+  let navAbortController = null;
+  let bankSyncPollTimer = 0;
+
   const readPending = () => {
     try { return JSON.parse(sessionStorage.getItem(storageKey) || "{}"); }
     catch (_) { return {}; }
   };
-  const writePending = (pending) => {
-    try { sessionStorage.setItem(storageKey, JSON.stringify(pending)); }
+  const writePending = (data) => {
+    try { sessionStorage.setItem(storageKey, JSON.stringify(data)); }
     catch (_) { /* The save action still works when browser storage is unavailable. */ }
   };
+  const pending = readPending();
+
   const encodeControls = (form, extra = {}) => {
     const pairs = [];
     form.querySelectorAll("input[name], select[name], textarea[name]").forEach((control) => {
@@ -22,29 +30,176 @@
     return pairs.map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join("&");
   };
 
-  document.querySelectorAll("[data-auto-dismiss]").forEach((notice) => {
-    window.setTimeout(() => {
-      notice.classList.add("notice-dismissed");
-      window.setTimeout(() => notice.remove(), 350);
-    }, 6000);
-  });
+  const applyCategoryColor = (select) => {
+    const color = select.selectedOptions[0]?.dataset.color;
+    if (color) select.style.setProperty("--category-select-color", color);
+    else select.style.removeProperty("--category-select-color");
+  };
 
-  document.querySelectorAll(".filters input[name='q']").forEach((input) => {
-    input.addEventListener("keydown", (event) => {
-      if (event.key !== "Enter") return;
-      event.preventDefault();
-      input.form?.requestSubmit();
+  const selectedGroupCategory = (form) => {
+    const select = form.querySelector("select[name='category_id']");
+    return select?.value || form.dataset.predictedCategory ||
+      form.querySelector("[data-group-action='accept']")?.dataset.predictedCategory || "";
+  };
+
+  function updateReviewCount(change) {
+    const counter = document.querySelector("#review-count[data-pending-count]");
+    if (!counter) return;
+    const count = Math.max(0, Number(counter.dataset.pendingCount || 0) + change);
+    counter.dataset.pendingCount = String(count);
+    counter.textContent = `/${count} waiting`;
+  }
+
+  const clearBankSyncPoll = () => {
+    if (bankSyncPollTimer) {
+      window.clearTimeout(bankSyncPollTimer);
+      bankSyncPollTimer = 0;
+    }
+  };
+
+  const mainNav = document.querySelector("[data-main-nav]");
+  const navIndicator = mainNav?.querySelector("[data-nav-indicator]");
+  const rectFor = (link) => ({ left: link.offsetLeft, width: link.offsetWidth });
+  const placeIndicator = (link, animate) => {
+    if (!mainNav || !navIndicator || !link) return;
+    const rect = rectFor(link);
+    navIndicator.classList.toggle("is-animated", Boolean(animate && !prefersReducedMotion));
+    navIndicator.style.width = `${rect.width}px`;
+    navIndicator.style.transform = `translateX(${rect.left}px)`;
+    mainNav.classList.add("has-indicator");
+    navIndicator.classList.add("is-ready");
+  };
+
+  const navLinkForPath = (pathname) => {
+    if (!mainNav) return null;
+    let targetPath = pathname;
+    if (pathname === "/training" || pathname === "/model-errors" || pathname === "/evaluate") {
+      targetPath = "/tools";
+    }
+    return Array.from(mainNav.querySelectorAll(".navlink")).find(
+      (link) => new URL(link.href, location.origin).pathname === targetPath
+    ) || mainNav.querySelector(".navlink");
+  };
+
+  const setActiveNav = (link, animate) => {
+    if (!mainNav || !link) return;
+    mainNav.querySelectorAll(".navlink").forEach((el) => el.classList.toggle("active", el === link));
+    placeIndicator(link, animate);
+  };
+
+  if (mainNav && navIndicator) {
+    const initialActive = mainNav.querySelector(".navlink.active");
+    if (initialActive) placeIndicator(initialActive, false);
+    window.addEventListener("resize", () => {
+      const current = mainNav.querySelector(".navlink.active");
+      if (current) placeIndicator(current, false);
     });
+  }
+
+  const navigateTo = async (rawUrl, { push = true } = {}) => {
+    const targetUrl = new URL(rawUrl, location.href);
+    if (targetUrl.origin !== location.origin) {
+      window.location.href = targetUrl.href;
+      return;
+    }
+
+    const currentMain = document.querySelector("main.main");
+    if (!currentMain) {
+      window.location.href = targetUrl.href;
+      return;
+    }
+
+    const prevPathname = location.pathname;
+    const nextNavLink = navLinkForPath(targetUrl.pathname);
+    if (nextNavLink) setActiveNav(nextNavLink, true);
+
+    if (navAbortController) navAbortController.abort();
+    const controller = new AbortController();
+    navAbortController = controller;
+    clearBankSyncPoll();
+    const swapDimTimer = window.setTimeout(() => {
+      if (navAbortController === controller) currentMain.classList.add("is-swapping");
+    }, 120);
+
+    try {
+      const response = await fetch(targetUrl.href, {
+        headers: { "Accept": "text/html" },
+        signal: controller.signal,
+      });
+      window.clearTimeout(swapDimTimer);
+      if (!response.ok) {
+        window.location.href = targetUrl.href;
+        return;
+      }
+      const html = await response.text();
+      if (navAbortController !== controller) return;
+
+      const doc = new DOMParser().parseFromString(html, "text/html");
+      const nextMain = doc.querySelector("main.main");
+      if (!nextMain) {
+        window.location.href = targetUrl.href;
+        return;
+      }
+
+      document.title = doc.title;
+      currentMain.innerHTML = nextMain.innerHTML;
+
+      const nextStatus = doc.querySelector(".mast-status");
+      const currentStatus = document.querySelector(".mast-status");
+      if (nextStatus && currentStatus) currentStatus.innerHTML = nextStatus.innerHTML;
+
+      const docActive = doc.querySelector("[data-main-nav] .navlink.active");
+      if (docActive && mainNav) {
+        const docPath = new URL(docActive.getAttribute("href") || "/", location.origin).pathname;
+        const matched = navLinkForPath(docPath);
+        if (matched) setActiveNav(matched, true);
+      }
+
+      if (push) history.pushState({}, "", targetUrl.href);
+      if (prevPathname !== targetUrl.pathname) window.scrollTo(0, 0);
+
+      initPage(currentMain);
+      requestAnimationFrame(() => {
+        if (navAbortController === controller) {
+          currentMain.classList.remove("is-swapping");
+          navAbortController = null;
+        }
+      });
+    } catch (error) {
+      window.clearTimeout(swapDimTimer);
+      if (error?.name === "AbortError") return;
+      currentMain.classList.remove("is-swapping");
+      window.location.href = targetUrl.href;
+    }
+  };
+
+  window.addEventListener("popstate", () => {
+    void navigateTo(location.href, { push: false });
   });
 
-  document.querySelectorAll("[data-category-details]").forEach((details) => {
-    details.addEventListener("toggle", async () => {
-      if (!details.open) return;
-      const container = details.querySelector("[data-category-transactions]");
-      if (!container || container.dataset.loaded === "true" || container.dataset.loading === "true") return;
-      container.dataset.loading = "true";
-      container.innerHTML = "<small>Loading transactions…</small>";
-      const query = `category_id=${encodeURIComponent(details.dataset.categoryId)}&period=${encodeURIComponent(details.dataset.period)}&date=${encodeURIComponent(details.dataset.date)}`;
+  document.addEventListener("click", (event) => {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const clicked = event.target instanceof Element ? event.target : event.target?.parentElement;
+    const link = clicked?.closest(".mast nav .navlink, .mast .brand, .segmented a.seg, .range-picker a.range-arrow, a[data-spa-link]");
+    if (!link || link.target || link.hasAttribute("download")) return;
+    const href = link.getAttribute("href");
+    if (!href) return;
+    event.preventDefault();
+    const targetUrl = new URL(href, location.href);
+    if (targetUrl.href === location.href) return;
+    void navigateTo(targetUrl.href, { push: true });
+  });
+
+  const loadCategoryTransactions = async (details) => {
+    const container = details.querySelector("[data-category-transactions]");
+    if (!container || container.dataset.loaded === "true") return;
+    if (container._loadPromise) {
+      await container._loadPromise;
+      return;
+    }
+    const loadDelayTimer = window.setTimeout(() => details.classList.add("is-loading"), 60);
+    const query = `category_id=${encodeURIComponent(details.dataset.categoryId)}&period=${encodeURIComponent(details.dataset.period)}&date=${encodeURIComponent(details.dataset.date)}`;
+    container._loadPromise = (async () => {
       try {
         const response = await fetch(`/category-transactions?${query}`, { headers: { "Accept": "text/html" } });
         const fragment = await response.text();
@@ -53,131 +208,63 @@
         container.dataset.loaded = "true";
       } catch (error) {
         container.textContent = error.message;
+        container.dataset.loaded = "false";
       } finally {
-        delete container.dataset.loading;
+        window.clearTimeout(loadDelayTimer);
+        details.classList.remove("is-loading");
+        delete container._loadPromise;
       }
-    });
-  });
-
-  let pending = readPending();
-  const applyCategoryColor = (select) => {
-    const color = select.selectedOptions[0]?.dataset.color;
-    if (color) select.style.setProperty("--category-select-color", color);
-    else select.style.removeProperty("--category-select-color");
+    })();
+    await container._loadPromise;
   };
-  document.querySelectorAll("[data-category-select]").forEach((select) => {
-    const id = select.closest("form")?.dataset.transactionId;
-    if (!id) return;
-    if (pending[id] && Array.from(select.options).some((option) => option.value === pending[id])) {
-      select.value = pending[id];
+
+  const animateDetails = (details, summary, opening) => {
+    const previous = activeDetailsAnims.get(details);
+    if (previous) {
+      previous.cancel();
+      activeDetailsAnims.delete(details);
     }
-    select.addEventListener("change", () => {
-      pending[id] = select.value;
-      writePending(pending);
-    });
-  });
-  document.querySelectorAll(".group-bulk-change").forEach((form) => {
-    form.addEventListener("click", (event) => event.stopPropagation());
-    form.addEventListener("change", (event) => {
-      event.stopPropagation();
-      if (event.target instanceof HTMLSelectElement) form.dataset.groupCategoryEdited = "true";
-    });
-  });
 
-  const selectedGroupCategory = (form) => {
-    const select = form.querySelector("select[name='category_id']");
-    return select?.value || form.dataset.predictedCategory ||
-      form.querySelector("[data-group-action='accept']")?.dataset.predictedCategory || "";
-  };
-  document.querySelectorAll("[data-group-row-form]").forEach((form) => {
-    const select = form.querySelector("select[name='category_id']");
-    if (select && !select.value) select.value = selectedGroupCategory(form);
-  });
-
-  document.querySelectorAll("[data-error-category]").forEach((select) => {
-    const id = `error:${select.dataset.errorCategory}`;
-    if (pending[id] && Array.from(select.options).some((option) => option.value === pending[id])) {
-      select.value = pending[id];
+    const startHeight = details.offsetHeight;
+    details.style.overflow = "hidden";
+    if (!opening) {
+      const endHeight = summary.offsetHeight;
+      const anim = details.animate(
+        { height: [`${startHeight}px`, `${endHeight}px`] },
+        { duration: 200, easing: "cubic-bezier(0.22, 1, 0.36, 1)" }
+      );
+      activeDetailsAnims.set(details, anim);
+      anim.onfinish = () => {
+        if (activeDetailsAnims.get(details) !== anim) return;
+        activeDetailsAnims.delete(details);
+        details.open = false;
+        details.style.height = "";
+        details.style.overflow = "";
+      };
+      anim.oncancel = () => {
+        if (activeDetailsAnims.get(details) === anim) activeDetailsAnims.delete(details);
+      };
+    } else {
+      details.style.height = `${startHeight}px`;
+      details.open = true;
+      const endHeight = details.scrollHeight;
+      const duration = Math.min(280, Math.max(190, Math.round(140 + endHeight * 0.22)));
+      const anim = details.animate(
+        { height: [`${startHeight}px`, `${endHeight}px`] },
+        { duration, easing: "cubic-bezier(0.22, 1, 0.36, 1)" }
+      );
+      activeDetailsAnims.set(details, anim);
+      anim.onfinish = () => {
+        if (activeDetailsAnims.get(details) !== anim) return;
+        activeDetailsAnims.delete(details);
+        details.style.height = "";
+        details.style.overflow = "";
+      };
+      anim.oncancel = () => {
+        if (activeDetailsAnims.get(details) === anim) activeDetailsAnims.delete(details);
+      };
     }
-    select.addEventListener("change", () => {
-      pending[id] = select.value;
-      writePending(pending);
-    });
-  });
-
-  document.querySelectorAll("select.category-select").forEach((select) => {
-    applyCategoryColor(select);
-    select.addEventListener("change", () => applyCategoryColor(select));
-  });
-
-  document.querySelectorAll("form[action='/reclassify']").forEach((form) => {
-    form.addEventListener("submit", () => {
-      const button = form.querySelector("button[type='submit'], button:not([type])");
-      if (!button) return;
-      button.disabled = true;
-      button.innerHTML = '<span class="loading-spinner" aria-hidden="true"></span> Reclassifying…';
-      button.setAttribute("aria-live", "polite");
-    });
-  });
-
-  const saveCategoryForm = async (form) => {
-      const id = form.dataset.transactionId;
-      const button = form.querySelector("button");
-      const state = form.querySelector(".save-state");
-      if (button) button.disabled = true;
-      if (state) state.textContent = "saving…";
-      try {
-        const response = await fetch(form.getAttribute("action") || location.pathname, {
-          method: "POST",
-          body: encodeControls(form),
-          headers: { "Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded" }
-        });
-        const result = await response.json();
-        if (!response.ok || !result.ok) throw new Error(result.error || "Save failed");
-
-        delete pending[id];
-        writePending(pending);
-        if (location.pathname === "/review") {
-          location.reload();
-          return;
-        } else {
-          const row = form.closest("tr");
-          const status = row?.querySelector(".tx-status");
-          if (status) status.innerHTML = '<span class="pill">manual</span>';
-          row?.classList.add("saved-row");
-          if (state) state.textContent = "saved";
-        }
-      } catch (error) {
-        if (state) state.textContent = `error: ${error.message}`;
-        return false;
-      } finally {
-        if (button) button.disabled = false;
-      }
-      return true;
   };
-
-  document.querySelectorAll("[data-category-form]").forEach((form) => {
-    form.addEventListener("submit", (event) => {
-      event.preventDefault();
-      void saveCategoryForm(form);
-    });
-  });
-
-  document.querySelectorAll("[data-save-all]").forEach((button) => {
-    button.addEventListener("click", async () => {
-      const forms = Array.from(document.querySelectorAll("[data-category-form]"));
-      const state = document.querySelector("[data-save-all-state]");
-      button.disabled = true;
-      let saved = 0;
-      let failed = 0;
-      for (const form of forms) {
-        if (await saveCategoryForm(form)) saved += 1;
-        else failed += 1;
-      }
-      if (state) state.textContent = failed ? `saved ${saved}; ${failed} failed` : `saved ${saved}`;
-      button.disabled = false;
-    });
-  });
 
   const appendRecentDecision = (decision) => {
     const body = document.querySelector("#recent-decisions");
@@ -205,13 +292,39 @@
     const button = document.createElement("button");
     button.type = "submit";
     button.className = "button";
-    button.textContent = "undo";
+    button.textContent = "Undo";
     form.append(hidden, button);
     action.appendChild(form);
     row.appendChild(action);
     body.prepend(row);
   };
 
+  const pollBankSyncStatus = async () => {
+    const panel = document.querySelector("[data-bank-sync-panel]");
+    if (!panel) return;
+    const state = document.querySelector("[data-bank-sync-state]");
+    const button = document.querySelector("[data-bank-sync-form] button");
+    try {
+      const response = await fetch("/bank-sync/status", { headers: { "Accept": "application/json" } });
+      if (!response.ok) return;
+      const status = await response.json();
+      if (status.running) {
+        if (state) state.textContent = "syncing…";
+        bankSyncPollTimer = window.setTimeout(pollBankSyncStatus, 1500);
+        return;
+      }
+      panel.dataset.bankRunning = "false";
+      if (button) {
+        button.disabled = false;
+        button.textContent = "Sync now";
+      }
+      void navigateTo(location.href, { push: false });
+    } catch (_) {
+      if (state) state.textContent = "status check failed";
+    }
+  };
+
+  // Delegated document listeners (registered once across SPA swaps)
   document.addEventListener("submit", async (event) => {
     const form = event.target;
     if (!(form instanceof HTMLFormElement)) return;
@@ -235,18 +348,27 @@
       if (!response.ok || !result.ok) throw new Error(result.error || "Save failed");
       if (isUndo) {
         form.closest("tr")?.remove();
-        location.reload();
+        void navigateTo(location.href, { push: false });
         return;
       }
       delete pending[`error:${result.example_id}`];
       writePending(pending);
-      form.closest("tr")?.remove();
-      const count = document.querySelector("#error-count");
-      const body = document.querySelector("#error-rows");
-      const remaining = body?.querySelectorAll("tr[data-error-row]").length || 0;
-      if (count) count.textContent = `/${remaining}`;
-      if (body && !remaining) body.innerHTML = '<tr id="no-errors"><td colspan="6" class="empty">No model errors to review</td></tr>';
-      appendRecentDecision(result);
+      const removedRow = form.closest("tr");
+      const finishErrorRowRemoval = () => {
+        removedRow?.remove();
+        const count = document.querySelector("#error-count");
+        const body = document.querySelector("#error-rows");
+        const remaining = body?.querySelectorAll("tr[data-error-row]").length || 0;
+        if (count) count.textContent = `/${remaining}`;
+        if (body && !remaining) body.innerHTML = '<tr id="no-errors"><td colspan="6" class="empty">No model errors to review</td></tr>';
+        appendRecentDecision(result);
+      };
+      if (removedRow && !prefersReducedMotion) {
+        removedRow.classList.add("is-removing");
+        window.setTimeout(finishErrorRowRemoval, 160);
+      } else {
+        finishErrorRowRemoval();
+      }
     } catch (error) {
       if (state) state.textContent = `error: ${error.message}`;
     } finally {
@@ -333,9 +455,8 @@
     if (state) state.textContent = "saving…";
     try {
       const body = new URLSearchParams(new FormData(form));
-      const endpoint = "/categorize";
       body.set("category_id", categoryId);
-      const response = await fetch(endpoint, {
+      const response = await fetch("/categorize", {
         method: "POST", body,
         headers: { "Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded" }
       });
@@ -359,212 +480,358 @@
     }
   });
 
-  function updateReviewCount(change) {
-    const counter = document.querySelector("#review-count[data-pending-count]");
-    if (!counter) return;
-    const count = Math.max(0, Number(counter.dataset.pendingCount || 0) + change);
-    counter.dataset.pendingCount = String(count);
-    counter.textContent = `/${count} waiting`;
-  }
-
-  const pollBankSyncStatus = async () => {
-    const panel = document.querySelector("[data-bank-sync-panel]");
-    const state = document.querySelector("[data-bank-sync-state]");
-    const button = document.querySelector("[data-bank-sync-form] button");
+  const saveCategoryForm = async (form) => {
+    const id = form.dataset.transactionId;
+    const button = form.querySelector("button");
+    const state = form.querySelector(".save-state");
+    if (button) button.disabled = true;
+    if (state) state.textContent = "saving…";
     try {
-      const response = await fetch("/bank-sync/status", { headers: { "Accept": "application/json" } });
-      if (!response.ok) return;
-      const status = await response.json();
-      if (status.running) {
-        if (state) state.textContent = "syncing…";
-        window.setTimeout(pollBankSyncStatus, 1500);
-        return;
+      const response = await fetch(form.getAttribute("action") || location.pathname, {
+        method: "POST",
+        body: encodeControls(form),
+        headers: { "Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded" }
+      });
+      const result = await response.json();
+      if (!response.ok || !result.ok) throw new Error(result.error || "Save failed");
+
+      delete pending[id];
+      writePending(pending);
+      if (location.pathname === "/review") {
+        void navigateTo(location.href, { push: false });
+        return true;
       }
-      if (panel) panel.dataset.bankRunning = "false";
-      if (button) {
-        button.disabled = false;
-        button.textContent = "sync now";
-      }
-      location.reload();
-    } catch (_) {
-      if (state) state.textContent = "status check failed";
+      const row = form.closest("tr");
+      const status = row?.querySelector(".tx-status");
+      if (status) status.innerHTML = '<span class="pill">manual</span>';
+      row?.classList.add("saved-row");
+      if (state) state.textContent = "saved";
+    } catch (error) {
+      if (state) state.textContent = `error: ${error.message}`;
+      return false;
+    } finally {
+      if (button) button.disabled = false;
     }
+    return true;
   };
 
-  document.querySelectorAll("[data-bank-sync-form]").forEach((form) => {
-    form.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      const button = form.querySelector("button");
-      const state = form.querySelector("[data-bank-sync-state]");
-      if (button) {
-        button.disabled = true;
-        button.innerHTML = '<span class="loading-spinner" aria-hidden="true"></span> Syncing…';
-      }
-      if (state) state.textContent = "starting…";
-      try {
-        const response = await fetch("/bank-sync", {
-          method: "POST",
-          body: encodeControls(form),
-          headers: { "Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded" }
-        });
-        const result = await response.json();
-        if (!response.ok || !result.ok) throw new Error(result.error || "Could not start sync");
-        window.setTimeout(pollBankSyncStatus, 1200);
-      } catch (error) {
-        if (button) {
-          button.disabled = false;
-          button.textContent = "sync now";
-        }
-        if (state) state.textContent = `error: ${error.message}`;
-      }
+  function initPage(root) {
+    root.querySelectorAll("[data-auto-dismiss]").forEach((notice) => {
+      window.setTimeout(() => {
+        notice.classList.add("notice-dismissed");
+        window.setTimeout(() => notice.remove(), 350);
+      }, 6000);
     });
-  });
 
-  if (document.querySelector("[data-bank-sync-panel][data-bank-running='true']")) {
-    window.setTimeout(pollBankSyncStatus, 1500);
-  }
-
-  document.querySelectorAll("[data-dismiss-alert-form]").forEach((form) => {
-    form.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      try {
-        const response = await fetch("/bank-sync/alerts/dismiss", {
-          method: "POST",
-          body: encodeControls(form),
-          headers: { "Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded" }
-        });
-        if (response.ok) form.closest("[data-alert-key]")?.remove();
-      } catch (_) { /* Fallback handled on next page load. */ }
+    root.querySelectorAll(".filters input[name='q']").forEach((input) => {
+      input.addEventListener("keydown", (event) => {
+        if (event.key !== "Enter") return;
+        event.preventDefault();
+        input.form?.requestSubmit();
+      });
     });
-  });
 
-  const totalEl = document.querySelector("[data-total-spending-value]");
-  const categoryRows = Array.from(document.querySelectorAll("[data-category-details]"));
-  if (totalEl && categoryRows.length > 0) {
-    const excludedStorageKey = "coin.excluded-categories.v1";
-    const rangeKey = `${categoryRows[0].dataset.period || "month"}:${categoryRows[0].dataset.date || ""}`;
-    const baseTotalPence = Number(totalEl.dataset.baseTotalPence || 0);
-    const summaryEl = document.querySelector("[data-excluded-summary]");
-    const noteEl = document.querySelector("[data-excluded-note]");
-    const resetBtn = document.querySelector("[data-reset-excluded]");
+    // Single-motion smooth accordions: for category rows, await data BEFORE opening
+    // so there is zero double-jump even on long lists.
+    root.querySelectorAll("details.category-detail, details.review-group, details.error-history, details.sync-runs-detail").forEach((details) => {
+      const summary = details.querySelector(":scope > summary");
+      if (!summary) return;
+      summary.addEventListener("click", async (event) => {
+        const target = event.target instanceof Element ? event.target : null;
+        if (target?.closest("button, a, input, select, option, label, form, .group-bulk-change")) return;
+        if (prefersReducedMotion) return;
+        event.preventDefault();
 
-    const formatMoney = (pence) => `£${(pence / 100).toLocaleString("en-GB", {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
-    })}`;
-
-    const readAllExcluded = () => {
-      try {
-        const parsed = JSON.parse(sessionStorage.getItem(excludedStorageKey) || "{}");
-        return parsed && typeof parsed === "object" ? parsed : {};
-      } catch (_) {
-        return {};
-      }
-    };
-
-    const writeExcludedIds = (ids) => {
-      const store = readAllExcluded();
-      if (ids.size > 0) store[rangeKey] = Array.from(ids);
-      else delete store[rangeKey];
-      try { sessionStorage.setItem(excludedStorageKey, JSON.stringify(store)); }
-      catch (_) { /* Exclusion still works in-memory when storage is unavailable. */ }
-    };
-
-    const initialStore = readAllExcluded();
-    const validIds = new Set(categoryRows.map((row) => row.dataset.categoryId));
-    const excludedIds = new Set(
-      Array.isArray(initialStore[rangeKey])
-        ? initialStore[rangeKey].map(String).filter((id) => validIds.has(id))
-        : []
-    );
-
-    const overallMax = Math.max(
-      1,
-      ...categoryRows.map((row) => Number(row.dataset.categoryTotalPence || 0))
-    );
-
-    const applyExclusions = () => {
-      let excludedPence = 0;
-      const excludedNames = [];
-      let maxIncluded = 0;
-
-      categoryRows.forEach((row) => {
-        const id = row.dataset.categoryId;
-        const pence = Number(row.dataset.categoryTotalPence || 0);
-        if (excludedIds.has(id)) {
-          excludedPence += pence;
-          excludedNames.push(row.dataset.categoryName || "Category");
-        } else if (pence > maxIncluded) {
-          maxIncluded = pence;
+        if (details.open) {
+          animateDetails(details, summary, false);
+          return;
         }
+        if (details.matches("[data-category-details]")) {
+          await loadCategoryTransactions(details);
+        }
+        animateDetails(details, summary, true);
       });
 
-      const scaleBase = maxIncluded > 0 ? maxIncluded : overallMax;
-      categoryRows.forEach((row) => {
-        const id = row.dataset.categoryId;
-        const name = row.dataset.categoryName || "Category";
-        const pence = Number(row.dataset.categoryTotalPence || 0);
-        const isExcluded = excludedIds.has(id);
-        row.classList.toggle("category-excluded", isExcluded);
-
-        const toggleBtn = row.querySelector("[data-category-toggle]");
-        if (toggleBtn) {
-          const label = isExcluded ? `Include ${name} in total` : `Exclude ${name} from total`;
-          toggleBtn.setAttribute("aria-pressed", isExcluded ? "true" : "false");
-          toggleBtn.setAttribute("title", label);
-          toggleBtn.setAttribute("aria-label", label);
-        }
-
-        const fill = row.querySelector("[data-bar-fill]");
-        if (fill && !isExcluded) {
-          fill.style.width = `${Math.max(3, Math.round((100 * pence) / scaleBase))}%`;
-        }
-      });
-
-      totalEl.textContent = formatMoney(Math.max(0, baseTotalPence - excludedPence));
-      if (summaryEl && noteEl) {
-        if (excludedNames.length > 0) {
-          noteEl.textContent = `excluding ${excludedNames.join(", ")} (−${formatMoney(excludedPence)})`;
-          summaryEl.hidden = false;
-        } else {
-          noteEl.textContent = "";
-          summaryEl.hidden = true;
-        }
+      if (details.matches("[data-category-details]")) {
+        details.addEventListener("toggle", () => {
+          if (details.open) void loadCategoryTransactions(details);
+        });
       }
-    };
+    });
 
-    const toggleCategory = (id) => {
+    root.querySelectorAll("[data-category-select]").forEach((select) => {
+      const id = select.closest("form")?.dataset.transactionId;
       if (!id) return;
-      if (excludedIds.has(id)) excludedIds.delete(id);
-      else excludedIds.add(id);
-      writeExcludedIds(excludedIds);
-      applyExclusions();
-    };
-
-    categoryRows.forEach((row) => {
-      const btn = row.querySelector("[data-category-toggle]");
-      if (!btn) return;
-      btn.addEventListener("click", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        toggleCategory(row.dataset.categoryId);
-      });
-      btn.addEventListener("keydown", (event) => {
-        if (event.key !== " " && event.key !== "Enter") return;
-        event.preventDefault();
-        event.stopPropagation();
-        toggleCategory(row.dataset.categoryId);
+      if (pending[id] && Array.from(select.options).some((option) => option.value === pending[id])) {
+        select.value = pending[id];
+      }
+      select.addEventListener("change", () => {
+        pending[id] = select.value;
+        writePending(pending);
       });
     });
 
-    if (resetBtn) {
-      resetBtn.addEventListener("click", () => {
-        excludedIds.clear();
-        writeExcludedIds(excludedIds);
-        applyExclusions();
+    root.querySelectorAll(".group-bulk-change").forEach((form) => {
+      form.addEventListener("click", (event) => event.stopPropagation());
+      form.addEventListener("change", (event) => {
+        event.stopPropagation();
+        if (event.target instanceof HTMLSelectElement) form.dataset.groupCategoryEdited = "true";
       });
+    });
+
+    root.querySelectorAll("[data-group-row-form]").forEach((form) => {
+      const select = form.querySelector("select[name='category_id']");
+      if (select && !select.value) select.value = selectedGroupCategory(form);
+    });
+
+    root.querySelectorAll("[data-error-category]").forEach((select) => {
+      const id = `error:${select.dataset.errorCategory}`;
+      if (pending[id] && Array.from(select.options).some((option) => option.value === pending[id])) {
+        select.value = pending[id];
+      }
+      select.addEventListener("change", () => {
+        pending[id] = select.value;
+        writePending(pending);
+      });
+    });
+
+    root.querySelectorAll("select.category-select").forEach((select) => {
+      applyCategoryColor(select);
+      select.addEventListener("change", () => applyCategoryColor(select));
+    });
+
+    root.querySelectorAll("form[action='/reclassify']").forEach((form) => {
+      form.addEventListener("submit", () => {
+        const button = form.querySelector("button[type='submit'], button:not([type])");
+        if (!button) return;
+        button.disabled = true;
+        button.innerHTML = '<span class="loading-spinner" aria-hidden="true"></span> Reclassifying…';
+        button.setAttribute("aria-live", "polite");
+      });
+    });
+
+    root.querySelectorAll("[data-category-form]").forEach((form) => {
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        void saveCategoryForm(form);
+      });
+    });
+
+    root.querySelectorAll("[data-save-all]").forEach((button) => {
+      button.addEventListener("click", async () => {
+        const forms = Array.from(root.querySelectorAll("[data-category-form]"));
+        const state = root.querySelector("[data-save-all-state]");
+        button.disabled = true;
+        let saved = 0;
+        let failed = 0;
+        for (const form of forms) {
+          if (await saveCategoryForm(form)) saved += 1;
+          else failed += 1;
+        }
+        if (state) state.textContent = failed ? `saved ${saved}; ${failed} failed` : `saved ${saved}`;
+        button.disabled = false;
+      });
+    });
+
+    root.querySelectorAll("[data-bank-sync-form]").forEach((form) => {
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const button = form.querySelector("button");
+        const state = form.querySelector("[data-bank-sync-state]");
+        if (button) {
+          button.disabled = true;
+          button.innerHTML = '<span class="loading-spinner" aria-hidden="true"></span> Syncing…';
+        }
+        if (state) state.textContent = "starting…";
+        try {
+          const response = await fetch("/bank-sync", {
+            method: "POST",
+            body: encodeControls(form),
+            headers: { "Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded" }
+          });
+          const result = await response.json();
+          if (!response.ok || !result.ok) throw new Error(result.error || "Could not start sync");
+          bankSyncPollTimer = window.setTimeout(pollBankSyncStatus, 1200);
+        } catch (error) {
+          if (button) {
+            button.disabled = false;
+            button.textContent = "Sync now";
+          }
+          if (state) state.textContent = `error: ${error.message}`;
+        }
+      });
+    });
+
+    if (root.querySelector("[data-bank-sync-panel][data-bank-running='true']")) {
+      bankSyncPollTimer = window.setTimeout(pollBankSyncStatus, 1500);
     }
 
-    applyExclusions();
+    root.querySelectorAll("[data-dismiss-alert-form]").forEach((form) => {
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        try {
+          const response = await fetch("/bank-sync/alerts/dismiss", {
+            method: "POST",
+            body: encodeControls(form),
+            headers: { "Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded" }
+          });
+          if (response.ok) {
+            const banner = form.closest("[data-alert-key]");
+            if (banner && !prefersReducedMotion) {
+              banner.classList.add("is-collapsing");
+              window.setTimeout(() => banner.remove(), 220);
+            } else {
+              banner?.remove();
+            }
+          }
+        } catch (_) { /* Fallback handled on next page load. */ }
+      });
+    });
+
+    // Overview category exclusion & smooth total glide
+    const totalEl = root.querySelector("[data-total-spending-value]");
+    const totalLabelEl = root.querySelector("[data-total-spending-label]");
+    const categoryRows = Array.from(root.querySelectorAll("[data-category-details]"));
+    if (totalEl && categoryRows.length > 0) {
+      const rangeKey = `${categoryRows[0].dataset.period || "month"}:${categoryRows[0].dataset.date || ""}`;
+      const baseTotalPence = Number(totalEl.dataset.baseTotalPence || 0);
+      const baseLabel = totalLabelEl?.dataset.baseLabel || totalLabelEl?.textContent || "Total spending";
+      let displayedPence = baseTotalPence;
+      let totalRafId = 0;
+
+      const formatMoney = (pence) => `£${(pence / 100).toLocaleString("en-GB", {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      })}`;
+
+      const animateTotalTo = (targetPence, animate) => {
+        if (totalRafId) {
+          cancelAnimationFrame(totalRafId);
+          totalRafId = 0;
+        }
+        if (!animate || prefersReducedMotion || displayedPence === targetPence) {
+          displayedPence = targetPence;
+          totalEl.textContent = formatMoney(targetPence);
+          return;
+        }
+        const startPence = displayedPence;
+        const startTime = performance.now();
+        const duration = 220;
+        const tick = (now) => {
+          const t = Math.min(1, (now - startTime) / duration);
+          const eased = 1 - Math.pow(1 - t, 3);
+          displayedPence = Math.round(startPence + (targetPence - startPence) * eased);
+          totalEl.textContent = formatMoney(displayedPence);
+          if (t < 1) totalRafId = requestAnimationFrame(tick);
+          else totalRafId = 0;
+        };
+        totalRafId = requestAnimationFrame(tick);
+      };
+
+      const readAllExcluded = () => {
+        try {
+          const parsed = JSON.parse(sessionStorage.getItem(excludedStorageKey) || "{}");
+          return parsed && typeof parsed === "object" ? parsed : {};
+        } catch (_) {
+          return {};
+        }
+      };
+
+      const writeExcludedIds = (ids) => {
+        const store = readAllExcluded();
+        if (ids.size > 0) store[rangeKey] = Array.from(ids);
+        else delete store[rangeKey];
+        try { sessionStorage.setItem(excludedStorageKey, JSON.stringify(store)); }
+        catch (_) { /* Exclusion still works in-memory when storage is unavailable. */ }
+      };
+
+      const initialStore = readAllExcluded();
+      const validIds = new Set(categoryRows.map((row) => row.dataset.categoryId));
+      const excludedIds = new Set(
+        Array.isArray(initialStore[rangeKey])
+          ? initialStore[rangeKey].map(String).filter((id) => validIds.has(id))
+          : []
+      );
+
+      const overallMax = Math.max(
+        1,
+        ...categoryRows.map((row) => Number(row.dataset.categoryTotalPence || 0))
+      );
+
+      const applyExclusions = (animate = false) => {
+        let excludedPence = 0;
+        let excludedCount = 0;
+        let maxIncluded = 0;
+
+        categoryRows.forEach((row) => {
+          const id = row.dataset.categoryId;
+          const pence = Number(row.dataset.categoryTotalPence || 0);
+          if (excludedIds.has(id)) {
+            excludedPence += pence;
+            excludedCount += 1;
+          } else if (pence > maxIncluded) {
+            maxIncluded = pence;
+          }
+        });
+
+        const scaleBase = maxIncluded > 0 ? maxIncluded : overallMax;
+        categoryRows.forEach((row) => {
+          const id = row.dataset.categoryId;
+          const name = row.dataset.categoryName || "Category";
+          const pence = Number(row.dataset.categoryTotalPence || 0);
+          const isExcluded = excludedIds.has(id);
+          row.classList.toggle("category-excluded", isExcluded);
+
+          const toggleBtn = row.querySelector("[data-category-toggle]");
+          if (toggleBtn) {
+            const label = isExcluded ? `Include ${name} in total` : `Exclude ${name} from total`;
+            toggleBtn.setAttribute("aria-pressed", isExcluded ? "true" : "false");
+            toggleBtn.setAttribute("title", label);
+            toggleBtn.setAttribute("aria-label", label);
+          }
+
+          const fill = row.querySelector("[data-bar-fill]");
+          if (fill && !isExcluded) {
+            fill.style.width = `${Math.max(3, Math.round((100 * pence) / scaleBase))}%`;
+          }
+        });
+
+        animateTotalTo(Math.max(0, baseTotalPence - excludedPence), animate);
+        if (totalLabelEl) {
+          totalLabelEl.textContent = excludedCount > 0
+            ? `${baseLabel} · ${excludedCount} excluded`
+            : baseLabel;
+        }
+      };
+
+      const toggleCategory = (id) => {
+        if (!id) return;
+        if (excludedIds.has(id)) excludedIds.delete(id);
+        else excludedIds.add(id);
+        writeExcludedIds(excludedIds);
+        applyExclusions(true);
+      };
+
+      categoryRows.forEach((row) => {
+        const btn = row.querySelector("[data-category-toggle]");
+        if (!btn) return;
+        btn.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          toggleCategory(row.dataset.categoryId);
+        });
+        btn.addEventListener("keydown", (event) => {
+          if (event.key !== " " && event.key !== "Enter") return;
+          event.preventDefault();
+          event.stopPropagation();
+          toggleCategory(row.dataset.categoryId);
+        });
+      });
+
+      applyExclusions(false);
+    }
   }
+
+  const initialMain = document.querySelector("main.main");
+  if (initialMain) initPage(initialMain);
 })();

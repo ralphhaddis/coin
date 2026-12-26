@@ -9,11 +9,7 @@ private enum TrackerSettings {
 }
 
 @MainActor
-private final class TrackerAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, NSToolbarDelegate {
-    private enum ToolbarID {
-        static let inbox = NSToolbarItem.Identifier("openInbox")
-        static let reload = NSToolbarItem.Identifier("reloadDashboard")
-    }
+private final class TrackerAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate {
 
     private var window: NSWindow!
     private var webView: WKWebView!
@@ -109,17 +105,16 @@ private final class TrackerAppDelegate: NSObject, NSApplicationDelegate, WKNavig
     private func buildWindow() {
         window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1180, height: 780),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         window.title = ""
         window.titleVisibility = .hidden
         window.appearance = NSAppearance(named: .darkAqua)
-        window.titlebarAppearsTransparent = false
+        window.titlebarAppearsTransparent = true
         window.backgroundColor = NSColor(calibratedRed: 22.0 / 255.0, green: 26.0 / 255.0, blue: 30.0 / 255.0, alpha: 1)
-        window.titlebarSeparatorStyle = .line
-        window.toolbarStyle = .unifiedCompact
+        window.titlebarSeparatorStyle = .none
         window.minSize = NSSize(width: 800, height: 560)
         window.center()
         window.isReleasedWhenClosed = false
@@ -127,7 +122,16 @@ private final class TrackerAppDelegate: NSObject, NSApplicationDelegate, WKNavig
         let root = NSView()
         root.wantsLayer = true
         root.layer?.backgroundColor = window.backgroundColor?.cgColor
-        webView = WKWebView(frame: .zero)
+        let contentController = WKUserContentController()
+        let desktopScript = WKUserScript(
+            source: "document.documentElement.classList.add('coin-desktop');",
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        )
+        contentController.addUserScript(desktopScript)
+        let webConfig = WKWebViewConfiguration()
+        webConfig.userContentController = contentController
+        webView = WKWebView(frame: .zero, configuration: webConfig)
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.translatesAutoresizingMaskIntoConstraints = false
@@ -173,11 +177,6 @@ private final class TrackerAppDelegate: NSObject, NSApplicationDelegate, WKNavig
         ])
 
         window.contentView = root
-        let toolbar = NSToolbar(identifier: "TrackerToolbar")
-        toolbar.delegate = self
-        toolbar.displayMode = .iconOnly
-        toolbar.sizeMode = .small
-        window.toolbar = toolbar
         installAppMenu()
         window.makeKeyAndOrderFront(nil)
     }
@@ -205,35 +204,6 @@ private final class TrackerAppDelegate: NSObject, NSApplicationDelegate, WKNavig
         editItem.submenu = editMenu
         mainMenu.addItem(editItem)
         NSApp.mainMenu = mainMenu
-    }
-
-    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [ToolbarID.inbox, .flexibleSpace, ToolbarID.reload]
-    }
-
-    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [ToolbarID.inbox, .flexibleSpace, ToolbarID.reload]
-    }
-
-    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
-                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
-        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-        if itemIdentifier == ToolbarID.inbox {
-            item.label = "Inbox"
-            item.paletteLabel = "Open Inbox Folder"
-            item.image = NSImage(systemSymbolName: "tray.and.arrow.down", accessibilityDescription: "Inbox")
-            item.target = self
-            item.action = #selector(openInbox)
-        } else if itemIdentifier == ToolbarID.reload {
-            item.label = "Reload"
-            item.paletteLabel = "Reload Dashboard"
-            item.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "Reload")
-            item.target = self
-            item.action = #selector(reloadDashboard)
-        } else {
-            return nil
-        }
-        return item
     }
 
     private func chooseOrRestoreProjectFolder() -> URL? {

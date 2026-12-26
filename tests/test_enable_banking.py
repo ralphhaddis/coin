@@ -369,9 +369,12 @@ class EnableBankingTestCase(unittest.TestCase):
                     notify_cooldown_hours=None, notify_fn=self._notify,
                 )
             html_out = web.imports_page()
-            self.assertIn("Bank sync · NatWest (Enable Banking)", html_out)
+            self.assertIn("<h2>Bank sync</h2>", html_out)
+            self.assertIn('data-bank-provider="Enable Banking"', html_out)
             self.assertIn("consent_expiring_7d", html_out)
             self.assertIn("bank-indicator", html_out)
+            tools_out = web.tools_page()
+            self.assertNotIn(">back<", tools_out.casefold())
 
             eb.dismiss_alert(self.db_path, "consent_expiring_7d")
             snap = web._bank_sync_snapshot(bypass_cache=True)
@@ -419,9 +422,40 @@ class EnableBankingTestCase(unittest.TestCase):
             self.assertIn('data-category-name="Groceries" data-category-total-pence="4500"', html_out)
             self.assertIn("data-category-toggle", html_out)
             self.assertIn('aria-label="Exclude Rent from total"', html_out)
-            self.assertIn("data-excluded-summary hidden", html_out)
-            self.assertIn("data-reset-excluded", html_out)
+            self.assertIn("data-total-spending-label", html_out)
+            self.assertIn("data-nav-indicator", html_out)
+            self.assertNotIn("data-excluded-summary", html_out)
             self.assertIn("data-bar-fill", html_out)
+
+    def test_overview_links_to_date_filtered_review(self) -> None:
+        today = date.today()
+        today_str = today.isoformat()
+        last_month_end = today.replace(day=1) - timedelta(days=1)
+        last_month_str = last_month_end.isoformat()
+        with mock.patch.object(web, "DATABASE", self.db_path), \
+             mock.patch.object(eb, "STATE_FILE", self.root / "no-eb.json"), \
+             mock.patch.object(web.synci_sync, "CONFIG_FILE", self.root / "no-synci.json"):
+            self._insert_csv_row(
+                acct_num="12345678", acct_name="Select",
+                tx_date=today_str, desc="THIS MONTH PENDING", amt=-1200, bal=100000,
+            )
+            self._insert_csv_row(
+                acct_num="12345678", acct_name="Select",
+                tx_date=last_month_str, desc="LAST MONTH PENDING", amt=-2300, bal=97700,
+            )
+            overview_html = web.dashboard("month", today_str)
+            self.assertIn(f'href="/review?period=month&amp;date={today_str}" data-spa-link>1</a>', overview_html)
+
+            filtered_html = web.review_page(period="month", anchor_text=today_str)
+            self.assertIn("THIS MONTH PENDING", filtered_html)
+            self.assertNotIn("LAST MONTH PENDING", filtered_html)
+            self.assertIn(today.strftime("%B %Y"), filtered_html)
+            self.assertIn("Show all (2)", filtered_html)
+
+            all_html = web.review_page()
+            self.assertIn("THIS MONTH PENDING", all_html)
+            self.assertIn("LAST MONTH PENDING", all_html)
+            self.assertNotIn("Show all (", all_html)
 
 
 if __name__ == "__main__":

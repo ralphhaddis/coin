@@ -260,7 +260,7 @@ class EndToEndBankSyncTests(unittest.TestCase):
                                 self.assertEqual(resp.status, 200)
                                 self.assertNotIn(secret_pw, body)
                                 if route == "/imports":
-                                    self.assertIn("backfill (90d)", body)
+                                    self.assertIn(">Backfill<", body)
                                     self.assertIn("synci_provider_error", body)
 
                         # CSRF: POST without Origin MUST return 403

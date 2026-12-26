@@ -296,7 +296,8 @@ class SynciSyncTestCase(unittest.TestCase):
              mock.patch.object(ss, "CONFIG_FILE", self.cfg_path):
             self.assertEqual(web._active_bank_provider(), "synci")
             html_out = web.imports_page()
-            self.assertIn("Bank sync · NatWest (Synci (SimpleFIN))", html_out)
+            self.assertIn("<h2>Bank sync</h2>", html_out)
+            self.assertIn('data-bank-provider="Synci (SimpleFIN)"', html_out)
             self.assertIn("bank-indicator", html_out)
 
     def test_id_rotation_same_day_duplicates_backup_and_rollback(self) -> None:

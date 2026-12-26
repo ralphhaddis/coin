@@ -120,7 +120,7 @@ def category_edit_form(
         f'<form class="inline-edit" data-category-form data-transaction-id="{transaction_id}" '
         f'method="post" action="/categorize"><input type="hidden" name="transaction_id" '
         f'value="{transaction_id}"><input type="hidden" name="return_to" value="{esc(return_to)}">'
-        f'{selector}<button class="{esc(button_class)}" type="submit">save</button>'
+        f'{selector}<button class="{esc(button_class)}" type="submit">Save</button>'
         '<small class="save-state" aria-live="polite"></small></form>'
     )
 
@@ -337,10 +337,10 @@ def shell(title: str, active: str, body: str, notice: str = "", *, bank_status: 
         alert_parts.append(
             f'<div class="alert-banner {sev_class}" role="alert" data-alert-key="{esc(key)}">'
             f'<div><strong>{esc(alert.get("title") or "Bank sync alert")}</strong> · {esc(alert.get("message") or "")}</div>'
-            f'<div class="alert-actions"><a class="button" href="/imports">details</a>'
+            f'<div class="alert-actions"><a class="button" href="/imports">Details</a>'
             f'<form method="post" action="/bank-sync/alerts/dismiss" data-dismiss-alert-form>'
             f'<input type="hidden" name="alert_key" value="{esc(key)}">'
-            f'<button class="button button-quiet" type="submit">dismiss</button></form></div></div>'
+            f'<button class="button button-quiet" type="submit">Dismiss</button></form></div></div>'
         )
     alerts_html = "".join(alert_parts)
 
@@ -367,9 +367,9 @@ def shell(title: str, active: str, body: str, notice: str = "", *, bank_status: 
             ind_label = "bank: ready"
         indicator_html = f'<a class="{ind_cls}" href="/imports"><i></i>{esc(ind_label)}</a>'
 
-    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(title)} · Coin</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head><body>
-      <header class="mast"><a class="brand" href="/">Coin<span>/</span></a><nav>{links}</nav><div class="mast-status">{indicator_html}<span class="local"><i></i>local</span></div></header>
-      <main class="main">{alerts_html}{notice_html}{body}<footer>{date.today().isoformat()} · sqlite · local</footer></main>
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(title)} · Coin</title><link rel="icon" type="image/png" href="/app-icon.png"><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head><body>
+      <header class="mast"><a class="brand" href="/">Coin<span class="brand-dot" aria-hidden="true"></span></a><nav data-main-nav>{links}<span class="nav-indicator" data-nav-indicator aria-hidden="true"></span></nav><div class="mast-status">{indicator_html}</div></header>
+      <main class="main">{alerts_html}{notice_html}{body}</main>
       </body></html>"""
 
 
@@ -396,17 +396,32 @@ def clamp_period_anchor(period: str, anchor: date, today: date | None = None) ->
     return min(anchor, latest_allowed)
 
 
-def dashboard(period: str = "month", anchor_text: str = "") -> str:
+def _resolve_period(period: str, anchor_text: str, *, default_period: str = "month") -> tuple[str, date, tuple[str, str] | None, str]:
+    """Normalize period/date inputs and return (period, clamped_anchor, bounds, range_label)."""
     if period not in {"week", "month", "year", "all"}:
-        period = "month"
+        period = default_period
     try:
         anchor = date.fromisoformat(anchor_text) if anchor_text else date.today()
     except ValueError:
         anchor = date.today()
+    anchor = clamp_period_anchor(period, anchor, date.today())
+    bounds = query_period(period, anchor)
+    if bounds is None:
+        return period, anchor, None, "all dates"
+    start_date, end_date = date.fromisoformat(bounds[0]), date.fromisoformat(bounds[1])
+    if period == "week":
+        range_label = f"{start_date:%d %b} – {end_date:%d %b %Y}"
+    elif period == "month":
+        range_label = start_date.strftime("%B %Y")
+    else:
+        range_label = str(start_date.year)
+    return period, anchor, bounds, range_label
+
+
+def dashboard(period: str = "month", anchor_text: str = "") -> str:
     today = date.today()
-    anchor = clamp_period_anchor(period, anchor, today)
+    period, anchor, bounds, range_label = _resolve_period(period, anchor_text, default_period="month")
     with db() as connection:
-        bounds = query_period(period, anchor)
         date_clause, date_params = ("", []) if bounds is None else (" AND t.transaction_date BETWEEN ? AND ?", list(bounds))
         stats = connection.execute(
             f"""SELECT COUNT(*) AS total,
@@ -445,27 +460,27 @@ def dashboard(period: str = "month", anchor_text: str = "") -> str:
     periods = "".join(f'<a class="seg {"selected" if p==period else ""}" href="/?period={p}&amp;date={anchor.isoformat()}">{label}</a>' for p,label in [("week","Week"),("month","Month"),("year","Year"),("all","All")])
     if bounds:
         start_date, end_date = date.fromisoformat(bounds[0]), date.fromisoformat(bounds[1])
-        if period == "week":
-            range_label = f"{start_date:%d %b} – {end_date:%d %b %Y}"
-        elif period == "month":
-            range_label = start_date.strftime("%B %Y")
-        else:
-            range_label = str(start_date.year)
         previous_link = f'<a class="range-arrow" aria-label="Previous period" href="/?period={period}&amp;date={(start_date-timedelta(days=1)).isoformat()}">‹</a>'
         current_period_start = date.fromisoformat(query_period(period, today)[0])
         period_ceiling = query_period(period, today)[1]
         next_link = (
             f'<a class="range-arrow" aria-label="Next period" href="/?period={period}&amp;date={(end_date+timedelta(days=1)).isoformat()}">›</a>'
-            if end_date < current_period_start else ""
+            if end_date < current_period_start else '<span class="range-arrow range-arrow-placeholder" aria-hidden="true"></span>'
         )
     else:
-        range_label, previous_link, next_link = "all dates", "", ""
-    date_form = "" if period == "all" else f'<form method="get" action="/"><input type="hidden" name="period" value="{period}"><input type="date" name="date" value="{anchor.isoformat()}" max="{period_ceiling}" aria-label="Choose a date"><button type="submit">go</button></form>'
+        previous_link = '<span class="range-arrow range-arrow-placeholder" aria-hidden="true"></span>'
+        next_link = '<span class="range-arrow range-arrow-placeholder" aria-hidden="true"></span>'
+    review_href = "/review" if period == "all" else f"/review?period={period}&amp;date={anchor.isoformat()}"
+    date_form = (
+        '<form class="range-date-form range-date-placeholder" aria-hidden="true"><input type="date" tabindex="-1"><button type="button" tabindex="-1">Go</button></form>'
+        if period == "all"
+        else f'<form class="range-date-form" method="get" action="/"><input type="hidden" name="period" value="{period}"><input type="date" name="date" value="{anchor.isoformat()}" max="{period_ceiling}" aria-label="Choose a date"><button type="submit">Go</button></form>'
+    )
     tr = "".join(f'<tr><td>{esc(r["transaction_date"])}</td><td class="merchant">{esc(r["raw_description"])}</td><td>{esc(r["account_name"])}</td><td>{category_tag(r["category"] or "Uncategorised")}</td><td class="amount {"negative" if r["amount_pence"]<0 else "positive"}">{money_number(r["amount_pence"])}</td></tr>' for r in recent)
     body = f"""<div class="page-head"><h1>Overview</h1><div class="range-tools"><div class="segmented">{periods}</div><div class="range-picker">{previous_link}<strong>{range_label}</strong>{next_link}{date_form}</div></div></div>
-      <section class="stats overview-stats"><div class="total-spending"><small>Total spending · {esc(range_label)}</small><strong data-total-spending-value data-base-total-pence="{stats["spend"]}">{money(stats["spend"])}</strong><div class="excluded-summary" data-excluded-summary hidden><small data-excluded-note></small><button type="button" class="link-reset" data-reset-excluded>reset</button></div></div><div><small>to review</small><strong><a href="/review">{stats["pending"] or 0}</a></strong></div></section>
-      <section class="panel"><div class="panel-head"><h2>Categories</h2><a href="/transactions">all transactions →</a></div>{bars}</section>
-      <section class="panel"><div class="panel-head"><h2>Recent</h2><a href="/transactions">browse →</a></div><div class="table-wrap"><table><thead><tr><th>Date</th><th>Description</th><th>Account</th><th>Category</th><th class="right">Amount (£)</th></tr></thead><tbody>{tr or '<tr><td colspan="5" class="empty">No transactions</td></tr>'}</tbody></table></div></section>"""
+      <section class="stats overview-stats"><div class="total-spending"><small data-total-spending-label data-base-label="Total spending · {esc(range_label)}">Total spending · {esc(range_label)}</small><strong data-total-spending-value data-base-total-pence="{stats["spend"]}">{money(stats["spend"])}</strong></div><div><small>To review</small><strong><a href="{review_href}" data-spa-link>{stats["pending"] or 0}</a></strong></div></section>
+      <section class="panel"><div class="panel-head"><h2>Categories</h2><a href="/transactions">All transactions →</a></div>{bars}</section>
+      <section class="panel"><div class="panel-head"><h2>Recent</h2><a href="/transactions">Browse →</a></div><div class="table-wrap"><table><thead><tr><th>Date</th><th>Description</th><th>Account</th><th>Category</th><th class="right">Amount (£)</th></tr></thead><tbody>{tr or '<tr><td colspan="5" class="empty">No transactions</td></tr>'}</tbody></table></div></section>"""
     return shell("Overview", "home", body)
 
 
@@ -548,13 +563,17 @@ def transaction_page(params: dict[str, list[str]], notice: str = "") -> str:
     base = {k:v[0] for k,v in params.items() if k in {"q","category","account"} and v and v[0]}
     previous = f'<a class="button button-quiet" href="/transactions?{urlencode(base|{"page":page-1})}">← Previous</a>' if page>1 else ""
     next_link = f'<a class="button button-quiet" href="/transactions?{urlencode(base|{"page":page+1})}">Next →</a>' if page<pages else ""
-    body = f'''<div class="page-head"><h1>Transactions <small>/{total}</small></h1><form method="post" action="/reclassify"><button class="button" type="submit">reclassify pending</button></form></div>
-      <section class="panel filter-panel"><form class="filters" method="get"><input name="q" value="{esc(search)}" placeholder="search" aria-label="Search transactions"><select class="category-select" name="category" aria-label="Filter by category">{cat_options}</select><select name="account" aria-label="Filter by account">{acc_options}</select><button class="button" type="submit">filter</button><a class="button" href="/transactions">reset</a></form></section>
+    body = f'''<div class="page-head"><h1>Transactions <small>/{total}</small></h1><form method="post" action="/reclassify"><button class="button" type="submit">Reclassify pending</button></form></div>
+      <section class="panel filter-panel"><form class="filters" method="get"><input name="q" value="{esc(search)}" placeholder="Search" aria-label="Search transactions"><select class="category-select" name="category" aria-label="Filter by category">{cat_options}</select><select name="account" aria-label="Filter by account">{acc_options}</select><button class="button" type="submit">Filter</button><a class="button" href="/transactions">Reset</a></form></section>
       <section class="panel"><div class="table-wrap"><table class="wide"><thead><tr><th>Date</th><th>Description</th><th>Account</th><th>Status</th><th class="right">Amount (£)</th><th>Category</th></tr></thead><tbody>{''.join(rows_html) or '<tr><td colspan="6" class="empty">No results</td></tr>'}</tbody></table></div><div class="pager"><span>{page}/{pages}</span>{previous}{next_link}</div></section>'''
     return shell("Transactions", "transactions", body, notice)
 
 
-def review_page(notice: str = "") -> str:
+def review_page(notice: str = "", period: str = "all", anchor_text: str = "") -> str:
+    period, anchor, bounds, range_label = _resolve_period(period, anchor_text, default_period="all")
+    filtered = bounds is not None
+    date_clause, date_params = ("", []) if bounds is None else (" AND t.transaction_date BETWEEN ? AND ?", list(bounds))
+    return_to = f"/review?period={period}&date={anchor.isoformat()}" if filtered else "/review"
     with db() as connection:
         cats = categories(connection)
         historical_labels: dict[tuple[str, int], dict[int, int]] = {}
@@ -565,14 +584,21 @@ def review_page(notice: str = "") -> str:
             labels = historical_labels.setdefault(key, {})
             labels[example["category_id"]] = labels.get(example["category_id"], 0) + 1
         rows = connection.execute(
-            """SELECT t.transaction_id,t.transaction_date,t.raw_description,t.amount_pence,t.category_id,
-                      t.category_source,t.classification_confidence,c.name AS category,a.account_name,
-                      a.account_id
-               FROM transactions t LEFT JOIN categories c ON c.category_id=t.category_id
-               JOIN accounts a ON a.account_id=t.account_id
-               WHERE t.review_required=1 OR t.category_id IS NULL
-               ORDER BY t.transaction_date DESC,t.transaction_id DESC"""
+            f"""SELECT t.transaction_id,t.transaction_date,t.raw_description,t.amount_pence,t.category_id,
+                       t.category_source,t.classification_confidence,c.name AS category,a.account_name,
+                       a.account_id
+                FROM transactions t LEFT JOIN categories c ON c.category_id=t.category_id
+                JOIN accounts a ON a.account_id=t.account_id
+                WHERE (t.review_required=1 OR t.category_id IS NULL){date_clause}
+                ORDER BY t.transaction_date DESC,t.transaction_id DESC""",
+            date_params,
         ).fetchall()
+        total_pending = (
+            connection.execute(
+                "SELECT COUNT(*) FROM transactions WHERE review_required=1 OR category_id IS NULL"
+            ).fetchone()[0]
+            if filtered else len(rows)
+        )
     exact_groups: dict[tuple[object, ...], list[sqlite3.Row]] = {}
     for row in rows:
         key = review_grouping_key(row) if row["category_source"] == "model" and row["category_id"] is not None else ("individual", row["transaction_id"])
@@ -655,17 +681,25 @@ def review_page(notice: str = "") -> str:
                     group_title += f' · {next(iter(shared_locations)).title()}'
             else:
                 group_title = review_group_title(members[0]["raw_description"])
-            repeated_groups.append((review_value, confidence_order, -len(members), f'''<details class="review-group" data-review-group><summary><span class="group-description">{esc(group_title)}</span><span class="group-count">{len(members)} transactions</span>{bulk_button}{bulk_form}</summary><div class="table-wrap"><table class="wide"><tbody>{''.join(row_html)}</tbody></table></div></details>'''))
+            repeated_groups.append((review_value, confidence_order, -len(members), f'''<details class="review-group" data-review-group><summary><span class="group-description">{esc(group_title)}</span><span class="group-count">{len(members)} transactions</span>{bulk_button}{bulk_form}</summary><div class="table-wrap"><table class="wide"><thead><tr><th>Date</th><th>Account</th><th>Description</th><th class="right">Amount (£)</th><th>Category</th></tr></thead><tbody>{''.join(row_html)}</tbody></table></div></details>'''))
         else:
             row = members[0]
             selector = category_select_html(cats, row["category_id"], attributes="data-category-select", required=True)
-            editor = category_edit_form(row["transaction_id"], selector, "/review")
+            editor = category_edit_form(row["transaction_id"], selector, return_to)
             individual_rows.append(f'''<tr data-transaction-row="{row["transaction_id"]}"><td>{esc(row["transaction_date"])}</td><td>{esc(row["account_name"])}</td><td class="merchant">{esc(row["raw_description"])}</td><td class="amount">{money_number(row["amount_pence"])}</td><td>{editor}</td></tr>''')
     repeated_groups.sort(key=lambda item: (-item[0], item[1], item[2]))
-    group_html = "".join(item[3] for item in repeated_groups) or '<p class="empty">No repeated transaction descriptions to group.</p>'
-    individual_html = ''.join(individual_rows) or '<tr><td colspan="5" class="empty">No individual transactions to review.</td></tr>'
-    group_headers = '<div class="review-column-head"><span>Date</span><span>Account</span><span>Description</span><span>Amount (£)</span><span>Category / actions</span></div>'
-    body = f'''<div class="page-head"><h1>Review <small id="review-count" data-pending-count="{len(rows)}">/{len(rows)} waiting</small></h1></div><section class="panel review-groups">{group_headers}<div class="review-group-list">{group_html}</div></section><section class="panel individual-review"><h2>Review transactions individually</h2><div class="table-wrap"><table class="wide"><thead><tr><th>Date</th><th>Account</th><th>Description</th><th>Amount (£)</th><th>Category</th></tr></thead><tbody>{individual_html}</tbody></table></div></section>'''
+    empty_group_msg = f"No grouped transactions in {esc(range_label)}." if filtered else "No grouped transactions."
+    empty_indiv_msg = f"Nothing to review in {esc(range_label)}." if filtered else "No individual transactions."
+    group_html = "".join(item[3] for item in repeated_groups) or f'<p class="empty">{empty_group_msg}</p>'
+    individual_html = ''.join(individual_rows) or f'<tr><td colspan="5" class="empty">{empty_indiv_msg}</td></tr>'
+    if filtered:
+        count_suffix = f"/{len(rows)} waiting · {esc(range_label)}"
+        show_all_label = f"Show all ({total_pending})" if total_pending != len(rows) else "Show all"
+        header_action = f'<a class="button" href="/review" data-spa-link>{show_all_label}</a>'
+    else:
+        count_suffix = f"/{len(rows)} waiting"
+        header_action = ""
+    body = f'''<div class="page-head"><h1>Review <small id="review-count" data-pending-count="{len(rows)}">{count_suffix}</small></h1>{header_action}</div><section class="panel review-groups"><div class="panel-head"><h2>Grouped</h2></div><div class="review-group-list">{group_html}</div></section><section class="panel individual-review"><div class="panel-head"><h2>Individual</h2></div><div class="table-wrap"><table class="wide"><thead><tr><th>Date</th><th>Account</th><th>Description</th><th class="right">Amount (£)</th><th>Category</th></tr></thead><tbody>{individual_html}</tbody></table></div></section>'''
     return shell("Review queue", "review", body, notice)
 
 
@@ -696,7 +730,11 @@ def imports_page(notice: str = "") -> str:
     inbox_rows = "".join(
         f'<tr><td>{esc(p.name)}</td><td>{"Waiting for download to finish" if p.suffix.casefold()==".csv" else "Only NatWest CSV files are processed; convert or remove this file"}</td><td><span class="pill {"pill-warn" if p.suffix.casefold()==".csv" else ""}">{"In inbox" if p.suffix.casefold()==".csv" else "Unsupported format"}</span></td></tr>'
         for p in pending_files
-    ) or '<tr><td colspan="3" class="empty">Inbox is clear.</td></tr>'
+    )
+    inbox_panel = (
+        f'<section class="panel"><h2>Inbox</h2><div class="table-wrap"><table><thead><tr><th>File</th><th>Note</th><th>Status</th></tr></thead><tbody>{inbox_rows}</tbody></table></div></section>'
+        if inbox_rows else ""
+    )
     rejected_rows = []
     for path in rejected_files:
         error_path = path.with_suffix(path.suffix + ".error.txt")
@@ -704,8 +742,8 @@ def imports_page(notice: str = "") -> str:
         rejected_rows.append(f'<tr><td>{esc(path.name)}</td><td class="reject-reason">{esc(reason)}</td></tr>')
     rejected_panel = (f'<section class="panel"><h2>Rejected</h2><div class="table-wrap"><table><thead><tr><th>File</th><th>Reason</th></tr></thead><tbody>{"".join(rejected_rows)}</tbody></table></div></section>'
                       if rejected_rows else "")
-    import_rows = "".join(f'<tr><td>{esc(r["imported_at"])}</td><td class="merchant">{esc(r["filename"])}</td><td>{r["row_count"]}</td><td>{r["needs_review"]}</td></tr>' for r in imports) or '<tr><td colspan="4" class="empty">No statements imported yet.</td></tr>'
-    activity = "".join(f'<li><span class="activity-dot"></span><b>{esc(e.get("event"))}</b> · {esc(e.get("filename") or "Coin service")} <small>{esc(e.get("at"))}</small></li>' for e in reversed(events)) or '<li class="empty">No activity recorded yet.</li>'
+    import_rows = "".join(f'<tr><td>{esc(r["imported_at"])}</td><td class="merchant">{esc(r["filename"])}</td><td class="right amount">{r["row_count"]}</td><td class="right amount">{r["needs_review"]}</td></tr>' for r in imports) or '<tr><td colspan="4" class="empty">No statements imported yet.</td></tr>'
+    activity = "".join(f'<li><b>{esc(e.get("event"))}</b> · {esc(e.get("filename") or "Coin service")} <small>{esc(e.get("at"))}</small></li>' for e in reversed(events)) or '<li class="empty">No activity recorded yet.</li>'
 
     bank_status = _bank_sync_snapshot()
     if bank_status.get("configured"):
@@ -718,7 +756,7 @@ def imports_page(notice: str = "") -> str:
         elif isinstance(days_left, int):
             consent_pill = f'<span class="pill">{days_left}d left · expires {esc(valid_until)}</span>'
         else:
-            consent_pill = '<span class="pill">configured</span>'
+            consent_pill = '<span class="pill">connected</span>'
         acct_rows_list = []
         for a in (bank_status.get("accounts") or []):
             err_code = a.get("last_error_code")
@@ -735,40 +773,42 @@ def imports_page(notice: str = "") -> str:
             f'<tr><td>{esc(str(r.get("started_at") or "")[:19].replace("T", " "))}</td>'
             f'<td>{esc(r.get("trigger"))}</td>'
             f'<td>{esc(r.get("status"))}</td>'
-            f'<td>{int(r.get("transactions_imported") or 0)}</td>'
-            f'<td>{int(r.get("duplicates_skipped") or 0)}</td>'
+            f'<td class="right amount">{int(r.get("transactions_imported") or 0)}</td>'
+            f'<td class="right amount">{int(r.get("duplicates_skipped") or 0)}</td>'
             f'<td class="reject-reason">{esc(r.get("error_summary") or "")}</td></tr>'
             for r in (bank_status.get("recent_runs") or [])
         ) or '<tr><td colspan="6" class="empty">No sync runs yet.</td></tr>'
         is_running = bool(bank_status.get("running"))
-        sync_btn_label = '<span class="loading-spinner" aria-hidden="true"></span> Syncing…' if is_running else "sync now"
+        sync_btn_label = '<span class="loading-spinner" aria-hidden="true"></span> Syncing…' if is_running else "Sync now"
         sync_btn_disabled = " disabled" if is_running else ""
         provider_label = str(bank_status.get("provider") or "Synci (SimpleFIN)")
         backfill_btn = (
             f'<form method="post" action="/bank-sync" data-bank-sync-form>'
             f'<input type="hidden" name="mode" value="backfill">'
-            f'<button class="button button-quiet" type="submit"{sync_btn_disabled}>backfill (90d)</button></form>'
+            f'<button class="button button-quiet" type="submit" title="Scan the last 90 days for any missing transactions"{sync_btn_disabled}>Backfill</button></form>'
             if _active_bank_provider() == "synci" else ""
         )
         bank_panel = (
-            f'<section class="panel" data-bank-sync-panel data-bank-running="{"true" if is_running else "false"}">'
-            f'<div class="panel-head"><div><h2>Bank sync · NatWest ({esc(provider_label)})</h2> {consent_pill}</div>'
+            f'<section class="panel" data-bank-sync-panel data-bank-provider="{esc(provider_label)}" data-bank-running="{"true" if is_running else "false"}">'
+            f'<div class="panel-head"><div><h2>Bank sync</h2> {consent_pill}</div>'
             f'<div class="alert-actions"><form method="post" action="/bank-sync" data-bank-sync-form>'
             f'<button class="button" type="submit"{sync_btn_disabled}>{sync_btn_label}</button>'
             f'<small class="save-state" data-bank-sync-state aria-live="polite"></small></form>{backfill_btn}</div></div>'
             f'<div class="table-wrap"><table><thead><tr><th>Account</th><th>Number</th><th>Last booked</th><th>Last sync</th><th>Status</th></tr></thead><tbody>{acct_rows}</tbody></table></div>'
-            f'<div class="table-wrap" style="margin-top:10px"><table><thead><tr><th>Started (UTC)</th><th>Trigger</th><th>Status</th><th>Imported</th><th>Skipped</th><th>Note</th></tr></thead><tbody>{run_rows}</tbody></table></div>'
+            f'<details class="sync-runs-detail"><summary>Recent sync runs</summary>'
+            f'<div class="table-wrap"><table><thead><tr><th>Started (UTC)</th><th>Trigger</th><th>Status</th><th class="right">Imported</th><th class="right">Skipped</th><th>Note</th></tr></thead><tbody>{run_rows}</tbody></table></div>'
+            f'</details>'
             f'</section>'
         )
     else:
         bank_panel = (
-            '<section class="panel"><div class="panel-head"><h2>Bank sync · NatWest (Synci)</h2>'
-            '<span class="pill">not configured</span></div>'
-            '<small>Connect NatWest on <strong>synci.io</strong> (SimpleFIN destination), then run '
-            '<code>./.venv/bin/python src/synci_sync.py claim</code>. See README.md for setup steps.</small></section>'
+            '<section class="panel"><div class="panel-head"><h2>Bank sync</h2>'
+            '<span class="pill">not connected</span></div>'
+            '<small>Connect NatWest via <strong>synci.io</strong>, then run '
+            '<code>./.venv/bin/python src/synci_sync.py claim</code>.</small></section>'
         )
 
-    body = f'''<div class="page-head"><h1>Imports</h1><form method="post" action="/scan"><button class="button" type="submit">scan inbox</button></form></div>{bank_panel}<section class="panel"><div class="table-wrap"><table><thead><tr><th>File</th><th>Status</th><th></th></tr></thead><tbody>{inbox_rows}</tbody></table></div></section>{rejected_panel}<section class="panel"><h2>History</h2><div class="table-wrap"><table><thead><tr><th>Imported</th><th>File</th><th>Rows</th><th>Review</th></tr></thead><tbody>{import_rows}</tbody></table></div></section><section class="panel"><h2>Activity</h2><ul class="activity">{activity}</ul></section>'''
+    body = f'''<div class="page-head"><h1>Imports</h1><form method="post" action="/scan"><button class="button" type="submit">Scan inbox</button></form></div>{bank_panel}{inbox_panel}{rejected_panel}<section class="panel"><h2>History</h2><div class="table-wrap"><table><thead><tr><th>Imported</th><th>File</th><th class="right">Rows</th><th class="right">Review</th></tr></thead><tbody>{import_rows}</tbody></table></div></section><section class="panel"><h2>Activity</h2><ul class="activity">{activity}</ul></section>'''
     return shell("Imports", "imports", body, notice, bank_status=bank_status)
 
 
@@ -777,7 +817,7 @@ def tools_page(notice: str = "") -> str:
         training_count = connection.execute("SELECT COUNT(*) FROM training_examples").fetchone()[0]
         manual_count = connection.execute("SELECT COUNT(*) FROM training_examples WHERE label_origin='manual'").fetchone()[0]
         pending_count = connection.execute("SELECT COUNT(*) FROM transactions WHERE review_required=1 OR category_id IS NULL").fetchone()[0]
-    body = f'''<div class="page-head"><h1>Tools</h1><a class="button button-quiet" href="/">back</a></div><section class="panel tool-list"><div><b>Reclassify pending</b><small>{pending_count} rows · model uses {training_count} examples</small></div><form method="post" action="/reclassify"><button class="button" type="submit">run</button></form></section><section class="panel tool-list"><div><b>Evaluate model</b><small>Chronological holdout report</small></div><form method="post" action="/evaluate"><button class="button" type="submit">run</button></form></section><section class="panel tool-list"><div><b>Model errors</b><small>Review holdout misclassifications</small></div><a class="button" href="/model-errors">open</a></section><section class="panel tool-list"><div><b>Training data</b><small>{manual_count} manually reviewed · {training_count} total</small></div><a class="button" href="/training">browse</a></section>'''
+    body = f'''<div class="page-head"><h1>Tools</h1></div><section class="panel tool-list"><div><b>Reclassify pending</b><small>{pending_count} rows · model uses {training_count} examples</small></div><form method="post" action="/reclassify"><button class="button" type="submit">Run</button></form></section><section class="panel tool-list"><div><b>Evaluate model</b><small>Chronological holdout report</small></div><form method="post" action="/evaluate"><button class="button" type="submit">Run</button></form></section><section class="panel tool-list"><div><b>Model errors</b><small>Review holdout misclassifications</small></div><a class="button" href="/model-errors">Open</a></section><section class="panel tool-list"><div><b>Training data</b><small>{manual_count} manually reviewed · {training_count} total</small></div><a class="button" href="/training">Browse</a></section>'''
     return shell("Tools", "tools", body, notice)
 
 
@@ -787,7 +827,7 @@ def training_page() -> str:
           FROM training_examples e JOIN categories c ON c.category_id=e.category_id ORDER BY COALESCE(e.reviewed_at,'') DESC,e.example_id DESC LIMIT 120""").fetchall()
         total = connection.execute("SELECT COUNT(*) FROM training_examples").fetchone()[0]
     trs = "".join(f'<tr><td>{esc(r["transaction_date"] or "—")}</td><td class="merchant">{esc(r["description"])}</td><td>{category_tag(r["category"])}</td><td>{esc(r["label_origin"])}</td><td>{esc(r["reviewed_at"] or "—")}</td></tr>' for r in rows)
-    body = f'<div class="page-head"><h1>Training <small>/{total:,}</small></h1><a class="button" href="/tools">back</a></div><section class="panel"><div class="table-wrap"><table><thead><tr><th>Date</th><th>Description</th><th>Category</th><th>Source</th><th>Reviewed</th></tr></thead><tbody>{trs}</tbody></table></div></section>'
+    body = f'<div class="page-head"><h1>Training <small>/{total:,}</small></h1><a class="button" href="/tools">Back</a></div><section class="panel"><div class="table-wrap"><table><thead><tr><th>Date</th><th>Description</th><th>Category</th><th>Source</th><th>Reviewed</th></tr></thead><tbody>{trs}</tbody></table></div></section>'
     return shell("Training data", "tools", body)
 
 
@@ -796,7 +836,7 @@ def error_review_page(notice: str = "") -> str:
         try:
             errors, _, _, _, _, _ = classify_holdout(connection, 0.20, "raw")
         except ValueError as exc:
-            return shell("Model errors", "tools", f'<div class="page-head"><h1>Model errors</h1><a class="button button-quiet" href="/tools">back to tools</a></div><section class="panel"><p class="empty">{esc(exc)}</p></section>', notice)
+            return shell("Model errors", "tools", f'<div class="page-head"><h1>Model errors</h1><a class="button button-quiet" href="/tools">Back to tools</a></div><section class="panel"><p class="empty">{esc(exc)}</p></section>', notice)
         categories_list = categories(connection)
         recent = connection.execute(
             """SELECT d.decision_id,d.decided_at,e.example_id,e.transaction_date,e.description,e.amount_pence,
@@ -822,8 +862,8 @@ def error_review_page(notice: str = "") -> str:
     recent_rows = []
     for decision in recent:
         disabled = "" if decision["can_undo"] else "disabled title=\"Undo newer decisions for this transaction first\""
-        recent_rows.append(f'''<tr data-decision-row="{decision["decision_id"]}"><td>{esc(decision["decided_at"])}</td><td>{esc(decision["transaction_date"] or "—")}</td><td class="merchant">{esc(decision["description"])}</td><td class="amount">{money_number(decision["amount_pence"])}</td><td>{category_tag(decision["previous_category"])} → {category_tag(decision["chosen_category"])}</td><td><form data-undo-form method="post" action="/undo-error-decision"><input type="hidden" name="decision_id" value="{decision["decision_id"]}"><button class="button" type="submit" {disabled}>undo</button></form></td></tr>''')
-    body = f'''<div class="page-head"><h1>Model errors <small id="error-count">/{len(errors)} to review</small></h1><a class="button button-quiet" href="/tools">back to tools</a></div><section class="panel"><div class="table-wrap"><table class="wide error-table"><thead><tr><th>Date</th><th>Account</th><th>Description</th><th>Value (£)</th><th>Label</th><th>Model</th></tr></thead><tbody id="error-rows">{''.join(error_rows) or '<tr id="no-errors"><td colspan="6" class="empty">No model errors to review</td></tr>'}</tbody></table></div></section><details class="panel error-history"><summary>Recent decisions</summary><div class="table-wrap"><table class="wide"><thead><tr><th>Decided</th><th>Date</th><th>Description</th><th>Value (£)</th><th>Label change</th><th></th></tr></thead><tbody id="recent-decisions">{''.join(recent_rows) or '<tr class="no-decisions"><td colspan="6" class="empty">No recent decisions</td></tr>'}</tbody></table></div></details>'''
+        recent_rows.append(f'''<tr data-decision-row="{decision["decision_id"]}"><td>{esc(decision["decided_at"])}</td><td>{esc(decision["transaction_date"] or "—")}</td><td class="merchant">{esc(decision["description"])}</td><td class="amount">{money_number(decision["amount_pence"])}</td><td>{category_tag(decision["previous_category"])} → {category_tag(decision["chosen_category"])}</td><td><form data-undo-form method="post" action="/undo-error-decision"><input type="hidden" name="decision_id" value="{decision["decision_id"]}"><button class="button" type="submit" {disabled}>Undo</button></form></td></tr>''')
+    body = f'''<div class="page-head"><h1>Model errors <small id="error-count">/{len(errors)} to review</small></h1><a class="button button-quiet" href="/tools">Back to tools</a></div><section class="panel"><div class="table-wrap"><table class="wide error-table"><thead><tr><th>Date</th><th>Account</th><th>Description</th><th class="right">Value (£)</th><th>Label</th><th>Model</th></tr></thead><tbody id="error-rows">{''.join(error_rows) or '<tr id="no-errors"><td colspan="6" class="empty">No model errors to review</td></tr>'}</tbody></table></div></section><details class="panel error-history"><summary>Recent decisions</summary><div class="table-wrap"><table class="wide"><thead><tr><th>Decided</th><th>Date</th><th>Description</th><th class="right">Value (£)</th><th>Label change</th><th></th></tr></thead><tbody id="recent-decisions">{''.join(recent_rows) or '<tr class="no-decisions"><td colspan="6" class="empty">No recent decisions</td></tr>'}</tbody></table></div></details>'''
     return shell("Model errors", "tools", body, notice)
 
 
@@ -864,6 +904,20 @@ class Handler(BaseHTTPRequestHandler):
             # The next request is independent; don't log a noisy traceback.
             return
 
+    def respond_bytes(self, data: bytes, status: int = 200, content_type: str = "application/octet-stream", cache_control: str = "private, max-age=3600") -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "same-origin")
+        self.send_header("Cache-Control", cache_control)
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
     def redirect(self, path: str) -> None:
         self.send_response(303)
         self.send_header("Location", path)
@@ -876,7 +930,7 @@ class Handler(BaseHTTPRequestHandler):
             f'<p>{esc(error)}</p><p>Fix the issue, then try again.</p></section>'
             if error else ""
         )
-        body = f'''<div class="page-head"><div><div class="eyebrow">FIRST RUN</div><h1>Set up your local Coin</h1><p>Coin is ready to create a private database on this computer.</p></div></div>
+        body = f'''<div class="page-head"><div><h1>Set up your local Coin</h1><p>Coin is ready to create a private database on this computer.</p></div></div>
         {error_html}<section class="panel"><h2>What setup does</h2><p>Creates an empty SQLite database and the folders used for statement imports and archives. It does not download, upload, or import any financial data.</p><p>Your database and statements stay on this computer. Import your own bank CSV statements after setup; do not copy somebody else's database if it contains their financial records.</p><form method="post" action="/setup"><button type="submit">Create my database</button></form></section>
         <section class="panel"><h2>After setup</h2><p>Coin will open its overview. Use the Imports page to add your own CSV statements. You can stop the app at any time with Ctrl-C in the terminal.</p></section>'''
         return shell("Set up Coin", "", body)
@@ -943,7 +997,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         parsed = urlparse(self.path)
         params = parse_qs(parsed.query)
-        if not DATABASE.is_file() and parsed.path not in {"/style.css", "/app.js"}:
+        if not DATABASE.is_file() and parsed.path not in {"/style.css", "/app.js", "/app-icon.png"}:
             self.respond(self.onboarding_page())
             return
         if parsed.path == "/style.css":
@@ -952,6 +1006,12 @@ class Handler(BaseHTTPRequestHandler):
         elif parsed.path == "/app.js":
             script = ROOT / "src" / "app.js"
             self.respond(script.read_text(encoding="utf-8"), content_type="text/javascript; charset=utf-8")
+        elif parsed.path == "/app-icon.png":
+            icon = ROOT / "public" / "app-icon.png"
+            if icon.is_file():
+                self.respond_bytes(icon.read_bytes(), content_type="image/png")
+            else:
+                self.respond("Not found", 404, "text/plain; charset=utf-8")
         elif parsed.path == "/":
             self.respond(dashboard((params.get("period") or ["month"])[0], (params.get("date") or [""])[0]))
         elif parsed.path == "/category-transactions":
@@ -964,20 +1024,25 @@ class Handler(BaseHTTPRequestHandler):
         elif parsed.path == "/transactions":
             self.respond(transaction_page(params))
         elif parsed.path == "/review":
+            period = (params.get("period") or ["all"])[0]
+            anchor_text = (params.get("date") or [""])[0]
             with db() as connection:
                 exact_matches = apply_exact_training_matches(connection)
                 merchant_matches = apply_merchant_training_matches(connection)
                 signature = _review_cache_signature(connection)
             count = exact_matches + merchant_matches
             notice = f"Automatically matched {count} transaction(s) to reviewed training data." if count else ""
-            global _review_page_cache_signature, _review_page_cache_html
-            with _review_page_cache_lock:
-                if not count and signature == _review_page_cache_signature:
-                    page = _review_page_cache_html
-                else:
-                    page = review_page(notice)
-                    _review_page_cache_signature = signature
-                    _review_page_cache_html = page
+            if period == "all":
+                global _review_page_cache_signature, _review_page_cache_html
+                with _review_page_cache_lock:
+                    if not count and signature == _review_page_cache_signature:
+                        page = _review_page_cache_html
+                    else:
+                        page = review_page(notice)
+                        _review_page_cache_signature = signature
+                        _review_page_cache_html = page
+            else:
+                page = review_page(notice, period, anchor_text)
             self.respond(page)
         elif parsed.path == "/imports":
             self.respond(imports_page())
