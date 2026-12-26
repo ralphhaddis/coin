@@ -850,6 +850,12 @@ def main() -> int:
         )
         for gap in report.coverage_gaps:
             print(f"Notice: Date gap on {gap['account']} from {gap['gap_start']} to {gap['gap_end']} (import a NatWest CSV to fill).")
+        if args.trigger == "scheduled" and report.status in {"ok", "partial"}:
+            try:
+                import spending_alerts
+                spending_alerts.evaluate_and_notify(args.database.expanduser().resolve(), scheduled=True)
+            except Exception as alert_exc:
+                print(f"Note: Spending alert evaluation skipped: {redact_secrets(str(alert_exc))}", file=sys.stderr)
         if report.error_summary:
             print(f"Note/Error: {redact_secrets(report.error_summary)}", file=sys.stderr)
             return 1 if report.status not in {"ok", "partial"} else 0

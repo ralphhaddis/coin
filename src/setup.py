@@ -12,7 +12,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_FILE = Path(__file__).with_name("schema.sql")
 MIGRATIONS_DIR = Path(__file__).with_name("migrations")
-LATEST_MIGRATION = 11
+LATEST_MIGRATION = 12
 
 
 class SetupError(RuntimeError):
