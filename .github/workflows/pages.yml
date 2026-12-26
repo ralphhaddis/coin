@@ -1,4 +1,4 @@
-name: Deploy local-finance-tracker information pages
+name: Deploy Coin information pages
 
 on:
   push:

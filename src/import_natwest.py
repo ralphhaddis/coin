@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Preview and import NatWest CSV transaction exports into local-finance-tracker's SQLite DB."""
+"""Preview and import NatWest CSV transaction exports into Coin's SQLite DB."""
 
 from __future__ import annotations
 
@@ -11,16 +11,18 @@ import sys
 import unicodedata
 import re
 from collections import Counter, defaultdict
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from difflib import SequenceMatcher
 from pathlib import Path
 
 from description_cleaner import clean_description
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_DATABASE = PROJECT_ROOT / "data" / "local-finance-tracker.sqlite"
+DEFAULT_DATABASE = PROJECT_ROOT / "data" / "coin.sqlite"
 REQUIRED_COLUMNS = {
     "Date",
     "Type",
@@ -39,9 +41,49 @@ class Transaction:
     transaction_type: str
     description: str
     amount_pence: int
-    balance_pence: int
+    balance_pence: int | None
     account_name: str
     account_number: str
+
+
+def canonical_uk_account_number(raw: str | None) -> str | None:
+    """Extract the canonical 8-digit UK account number from CSV, BBAN, or IBAN formats."""
+    if not raw:
+        return None
+    cleaned = re.sub(r"[\s'\-\u2010-\u2015]+", "", str(raw)).upper()
+    if cleaned.startswith("EB:"):
+        return None
+    # UK IBAN: GB + 2 check digits + 4 bank letters + 6 sort code digits + 8 account digits
+    if re.fullmatch(r"GB\d{2}[A-Z]{4}\d{14}", cleaned):
+        return cleaned[-8:]
+    # Pure digits: 8-digit account number or 14-digit sortcode+account (BBAN)
+    if cleaned.isdigit():
+        if len(cleaned) == 8:
+            return cleaned
+        if len(cleaned) == 14:
+            return cleaned[-8:]
+    return None
+
+
+def cross_source_merchant_score(left_raw: str, right_raw: str) -> float:
+    """Score similarity between cleaned merchant descriptions across CSV and Open Banking."""
+    left = normalise(clean_description(left_raw) or left_raw)
+    right = normalise(clean_description(right_raw) or right_raw)
+    if not left or not right:
+        return 0.0
+    if left == right:
+        return 1.0
+    shorter, longer = (left, right) if len(left) <= len(right) else (right, left)
+    if len(shorter) >= 4 and shorter in longer:
+        return max(0.85, SequenceMatcher(None, left, right, autojunk=False).ratio())
+    return SequenceMatcher(None, left, right, autojunk=False).ratio()
+
+
+def _parse_iso_date_safe(value: str) -> date | None:
+    try:
+        return date.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def pounds_to_pence(value: str | None, *, field: str, row_number: int) -> int:
@@ -124,8 +166,8 @@ def parse_csv(path: Path) -> tuple[list[Transaction], str]:
     return transactions, digest.hexdigest()
 
 
-def money(pence: int) -> str:
-    return f"£{pence / 100:,.2f}"
+def money(pence: int | None) -> str:
+    return f"£{(pence or 0) / 100:,.2f}"
 
 
 def masked_account(number: str) -> str:
@@ -249,7 +291,7 @@ def training_lookup(
 def remove_already_imported_rows(
     connection: sqlite3.Connection, transactions: list[Transaction]
 ) -> tuple[list[Transaction], int]:
-    """Filter row-for-row overlap using account, full transaction fields, and occurrence counts."""
+    """Filter row-for-row overlap using exact CSV fields plus fuzzy matching against Open Banking rows."""
     existing: dict[tuple[str, str, str, str, int, int], int] = {}
     rows = connection.execute(
         """SELECT a.account_number,t.transaction_date,t.transaction_type,t.raw_description,
@@ -262,7 +304,7 @@ def remove_already_imported_rows(
         existing[(row[0], row[1], row[2], normalise(row[3]), row[4], row[5] or 0)] = row[6]
 
     seen: Counter[tuple[str, str, str, str, int, int]] = Counter()
-    retained: list[Transaction] = []
+    after_exact: list[Transaction] = []
     skipped = 0
     for transaction in transactions:
         key = (
@@ -271,18 +313,87 @@ def remove_already_imported_rows(
             transaction.transaction_type,
             normalise(transaction.description),
             transaction.amount_pence,
-            transaction.balance_pence,
+            transaction.balance_pence or 0,
         )
         seen[key] += 1
-        if seen[key] <= existing.get(key, 0):
+        if transaction.balance_pence is not None and seen[key] <= existing.get(key, 0):
             skipped += 1
         else:
-            retained.append(transaction)
+            after_exact.append(transaction)
+
+    if not after_exact:
+        return after_exact, skipped
+
+    # Secondary pass: match incoming CSV rows against existing Open Banking rows (balance_pence IS NULL)
+    eb_rows = connection.execute(
+        """SELECT t.transaction_id, a.account_number, t.transaction_date, t.raw_description, t.amount_pence
+           FROM transactions t JOIN accounts a USING(account_id)
+           WHERE t.balance_pence IS NULL"""
+    ).fetchall()
+    if not eb_rows:
+        return after_exact, skipped
+
+    eb_by_bucket: dict[tuple[str, int], list[tuple[int, date, str]]] = defaultdict(list)
+    for tx_id, acct_num, tx_date, raw_desc, amt_pence in eb_rows:
+        parsed_dt = _parse_iso_date_safe(tx_date)
+        if parsed_dt is None:
+            continue
+        bucket_acct = canonical_uk_account_number(acct_num) or acct_num
+        eb_by_bucket[(bucket_acct, int(amt_pence))].append((int(tx_id), parsed_dt, str(raw_desc)))
+
+    # 1-to-1 greedy best-score match so two identical same-day coffees don't collapse.
+    candidate_pairs: list[tuple[float, int, int]] = []
+    tx_indices_by_pos = list(range(len(after_exact)))
+    for idx in tx_indices_by_pos:
+        tx = after_exact[idx]
+        tx_dt = _parse_iso_date_safe(tx.transaction_date)
+        if tx_dt is None:
+            continue
+        bucket_acct = canonical_uk_account_number(tx.account_number) or tx.account_number
+        for eb_tx_id, eb_dt, eb_desc in eb_by_bucket.get((bucket_acct, tx.amount_pence), ()):
+            day_diff = abs((tx_dt - eb_dt).days)
+            if day_diff > 2:
+                continue
+            sim = cross_source_merchant_score(tx.description, eb_desc)
+            if sim < 0.75:
+                continue
+            # Prefer exact date matches, then higher merchant similarity.
+            score = sim + (0.20 if day_diff == 0 else (0.05 if day_diff == 1 else 0.0))
+            candidate_pairs.append((score, idx, eb_tx_id))
+
+    candidate_pairs.sort(key=lambda item: item[0], reverse=True)
+    matched_csv: set[int] = set()
+    matched_eb: set[int] = set()
+    for _score, csv_idx, eb_tx_id in candidate_pairs:
+        if csv_idx in matched_csv or eb_tx_id in matched_eb:
+            continue
+        matched_csv.add(csv_idx)
+        matched_eb.add(eb_tx_id)
+
+    retained = [tx for idx, tx in enumerate(after_exact) if idx not in matched_csv]
+    skipped += len(matched_csv)
     return retained, skipped
 
 
-TRANSFER_CUES = ("transfer", "faster payment", "own account", "internal transfer")
-TRANSFER_TYPE_CODES = {"tfr", "fpo", "fpi", "fps"}
+TRANSFER_CUES = (
+    "transfer",
+    "faster payment",
+    "own account",
+    "internal transfer",
+    "bank transfer",
+    "via mobile",
+    "online banking",
+    "mobile banking",
+    "to a/c",
+    "from a/c",
+)
+TRANSFER_TYPE_CODES = {"tfr", "fpo", "fpi", "fps", "dpc"}
+PAIRABLE_TYPE_CODES = TRANSFER_TYPE_CODES | {"dbit", "crdt"}
+_CARD_PURCHASE_RE = re.compile(r"^\s*\d{3,6}\s+\d{1,2}[A-Z]{3}\d{2}\b", flags=re.IGNORECASE)
+
+
+def _is_card_purchase(description: str) -> bool:
+    return bool(_CARD_PURCHASE_RE.match(description or ""))
 
 
 def looks_like_bank_transfer(description: str, transaction_type: str) -> bool:
@@ -291,49 +402,112 @@ def looks_like_bank_transfer(description: str, transaction_type: str) -> bool:
     return bool(tokens & TRANSFER_TYPE_CODES) or any(cue in text for cue in TRANSFER_CUES)
 
 
+def references_own_account(
+    description: str,
+    source_account_number: str,
+    known_accounts: Sequence[tuple[str, str]],
+) -> bool:
+    """Return True if description unambiguously references another local account (e.g. Saver)."""
+    if not description or _is_card_purchase(description):
+        return False
+    source_canon = canonical_uk_account_number(source_account_number) or source_account_number
+    desc_norm = normalise(description)
+    # Strip spaces/hyphens inside sort-code/account pairs while preserving word boundaries elsewhere.
+    desc_compact_digits = re.sub(r"(?<=\d)[\s\-']+(?=\d)", "", desc_norm)
+    has_cue = any(cue in desc_norm for cue in TRANSFER_CUES)
+
+    for acct_num, acct_name in known_accounts:
+        other_canon = canonical_uk_account_number(acct_num) or acct_num
+        if other_canon == source_canon:
+            continue
+        # 1. Exact canonical 8-digit account number match (e.g. 12345678 or 000000-12345678)
+        if other_canon.isdigit() and len(other_canon) == 8:
+            if re.search(rf"(?<!\d){re.escape(other_canon)}(?!\d)", desc_compact_digits):
+                return True
+        # 2. Standalone account name match (length >= 4) paired with to/from or transfer/mobile cue
+        name_norm = normalise(acct_name or "")
+        if len(name_norm) >= 4:
+            escaped = re.escape(name_norm)
+            if re.search(rf"\b(?:to|from)\s+{escaped}\b", desc_norm):
+                return True
+            if has_cue and re.search(rf"\b{escaped}\b", desc_norm):
+                return True
+    return False
+
+
 def detect_internal_transfer_pairs(
     connection: sqlite3.Connection, transactions: list[Transaction]
 ) -> tuple[set[int], set[int]]:
-    """Find unambiguous opposite-value transfer pairs on different accounts and dates.
+    """Find single-sided own-account transfers and unique opposite-value cross-account pairs.
 
-    NatWest CSVs contain dates but no transaction times, so the strongest available
-    time match is the same transaction date. Only unique one-to-one matches qualify.
-    Returns incoming CSV row numbers and existing transaction IDs.
+    Pass 1 catches transfers referencing another local account (such as an unsynced Saver).
+    Pass 2 pairs opposite-value entries on different canonical accounts (supporting Open Banking
+    DBIT/CRDT entries and ±1 day posting lag when at least one side has an explicit transfer cue).
+    Returns incoming transaction row numbers and existing transaction IDs.
     """
+    if not transactions:
+        return set(), set()
+
+    known_accounts = [
+        (str(r[0]), str(r[1]))
+        for r in connection.execute("SELECT account_number, account_name FROM accounts").fetchall()
+    ]
+
+    incoming_rows: set[int] = set()
+    existing_ids: set[int] = set()
     candidates: dict[tuple[str, int], dict[str, object]] = {}
+
     for transaction in transactions:
-        if transaction.amount_pence == 0 or not looks_like_bank_transfer(transaction.description, transaction.transaction_type):
+        if transaction.amount_pence == 0:
             continue
-        key = ("new", transaction.source_row_number)
-        candidates[key] = {
-            "account": transaction.account_number,
-            "date": transaction.transaction_date,
+        own_ref = references_own_account(transaction.description, transaction.account_number, known_accounts)
+        if own_ref:
+            incoming_rows.add(transaction.source_row_number)
+        explicit = own_ref or looks_like_bank_transfer(transaction.description, transaction.transaction_type)
+        pairable_type = transaction.transaction_type.strip().casefold() in PAIRABLE_TYPE_CODES
+        if not explicit and (not pairable_type or _is_card_purchase(transaction.description)):
+            continue
+        parsed_dt = _parse_iso_date_safe(transaction.transaction_date)
+        if parsed_dt is None:
+            continue
+        canon_acct = canonical_uk_account_number(transaction.account_number) or transaction.account_number
+        candidates[("new", transaction.source_row_number)] = {
+            "account": canon_acct,
+            "date": parsed_dt,
             "amount": transaction.amount_pence,
-            "description": transaction.description,
-            "type": transaction.transaction_type,
+            "explicit": explicit,
         }
 
     if not candidates:
-        return set(), set()
+        return incoming_rows, existing_ids
 
-    placeholders = ",".join("?" for _ in {item["date"] for item in candidates.values()})
-    dates = sorted({item["date"] for item in candidates.values()})
+    min_date = min(item["date"] for item in candidates.values()) - timedelta(days=1)
+    max_date = max(item["date"] for item in candidates.values()) + timedelta(days=1)
     existing_rows = connection.execute(
-        f"""SELECT t.transaction_id,a.account_number,t.transaction_date,t.amount_pence,
-                   t.raw_description,t.transaction_type,t.category_source,c.kind
-            FROM transactions t JOIN accounts a USING(account_id)
-            LEFT JOIN categories c USING(category_id)
-            WHERE t.transaction_date IN ({placeholders}) AND t.amount_pence<>0
-              AND t.category_source IN ('unreviewed','model','training_lookup')
-              AND COALESCE(c.kind,'')<>'transfer'""",
-        dates,
+        """SELECT t.transaction_id, a.account_number, t.transaction_date, t.amount_pence,
+                  t.raw_description, t.transaction_type, t.category_source, c.kind
+           FROM transactions t JOIN accounts a USING(account_id)
+           LEFT JOIN categories c USING(category_id)
+           WHERE t.transaction_date BETWEEN ? AND ? AND t.amount_pence<>0
+             AND t.category_source IN ('unreviewed','model','training_lookup')
+             AND COALESCE(c.kind,'')<>'transfer'""",
+        (min_date.isoformat(), max_date.isoformat()),
     ).fetchall()
     for row in existing_rows:
-        if not looks_like_bank_transfer(row[4], row[5]):
+        own_ref = references_own_account(row[4], row[1], known_accounts)
+        explicit = own_ref or looks_like_bank_transfer(row[4], row[5])
+        pairable_type = str(row[5] or "").strip().casefold() in PAIRABLE_TYPE_CODES
+        if not explicit and (not pairable_type or _is_card_purchase(row[4])):
             continue
-        candidates[("old", row[0])] = {
-            "account": row[1], "date": row[2], "amount": row[3],
-            "description": row[4], "type": row[5],
+        parsed_dt = _parse_iso_date_safe(row[2])
+        if parsed_dt is None:
+            continue
+        canon_acct = canonical_uk_account_number(row[1]) or row[1]
+        candidates[("old", int(row[0]))] = {
+            "account": canon_acct,
+            "date": parsed_dt,
+            "amount": int(row[3]),
+            "explicit": explicit,
         }
 
     adjacency: dict[tuple[str, int], set[tuple[str, int]]] = {key: set() for key in candidates}
@@ -344,13 +518,13 @@ def detect_internal_transfer_pairs(
             right = candidates[right_key]
             if left_key[0] == right_key[0] == "old":
                 continue
-            if (left["date"] == right["date"] and left["account"] != right["account"]
-                    and left["amount"] == -right["amount"]):
+            if left["account"] == right["account"] or left["amount"] != -right["amount"]:
+                continue
+            day_diff = abs((left["date"] - right["date"]).days)
+            if day_diff == 0 or (day_diff == 1 and (left["explicit"] or right["explicit"])):
                 adjacency[left_key].add(right_key)
                 adjacency[right_key].add(left_key)
 
-    incoming_rows: set[int] = set()
-    existing_ids: set[int] = set()
     for key, matches in adjacency.items():
         if len(matches) != 1:
             continue
@@ -416,11 +590,15 @@ def commit_import(
     model_name: str | None = None,
     transfer_rows: set[int] | None = None,
     transfer_existing_ids: set[int] | None = None,
+    *,
+    preserve_existing_account_names: bool = False,
+    on_transaction_inserted: Callable[[sqlite3.Connection, Transaction, int], None] | None = None,
 ) -> int:
     database.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(database)
+    connection = sqlite3.connect(database, timeout=15)
     try:
         connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA busy_timeout = 15000")
         connection.execute("BEGIN IMMEDIATE")
         if transfer_rows is None or transfer_existing_ids is None:
             detected_rows, detected_existing = detect_internal_transfer_pairs(connection, transactions)
@@ -462,11 +640,17 @@ def commit_import(
         for transaction in transactions:
             number = transaction.account_number
             if number not in account_ids:
-                connection.execute(
-                    "INSERT INTO accounts (account_number, account_name) VALUES (?, ?) "
-                    "ON CONFLICT(account_number) DO UPDATE SET account_name = excluded.account_name",
-                    (number, transaction.account_name),
-                )
+                if preserve_existing_account_names:
+                    connection.execute(
+                        "INSERT OR IGNORE INTO accounts (account_number, account_name) VALUES (?, ?)",
+                        (number, transaction.account_name),
+                    )
+                else:
+                    connection.execute(
+                        "INSERT INTO accounts (account_number, account_name) VALUES (?, ?) "
+                        "ON CONFLICT(account_number) DO UPDATE SET account_name = excluded.account_name",
+                        (number, transaction.account_name),
+                    )
                 account_ids[number] = connection.execute(
                     "SELECT account_id FROM accounts WHERE account_number = ?", (number,)
                 ).fetchone()[0]
@@ -474,7 +658,7 @@ def commit_import(
             category_id, match_state = training_lookup(connection, transaction, merchant_lookup)
             has_training_match = match_state in ("hit", "merchant_hit")
             is_transfer = transaction.source_row_number in transfer_rows
-            connection.execute(
+            tx_cursor = connection.execute(
                 """INSERT INTO transactions (
                        account_id, import_id, source_row_number, transaction_date,
                        transaction_type, raw_description, amount_pence, balance_pence,
@@ -503,6 +687,8 @@ def commit_import(
                     else model_name,
                 ),
             )
+            if on_transaction_inserted is not None:
+                on_transaction_inserted(connection, transaction, int(tx_cursor.lastrowid))
         connection.commit()
         return import_id
     except Exception:

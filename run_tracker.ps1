@@ -18,7 +18,7 @@ if (-not (Test-Path -LiteralPath $Python)) {
 }
 
 & $Python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"
-if ($LASTEXITCODE -ne 0) { throw 'local-finance-tracker requires Python 3.10 or newer. Recreate .venv with a supported Python version.' }
+if ($LASTEXITCODE -ne 0) { throw 'Coin requires Python 3.10 or newer. Recreate .venv with a supported Python version.' }
 
 & $Python -c 'from importlib.metadata import version; from pathlib import Path; import sys; reqs=[line.strip().split("==", 1) for line in Path("requirements.txt").read_text().splitlines() if line.strip() and not line.lstrip().startswith("#")]; sys.exit(0 if all(version(name) == wanted for name, wanted in reqs) else 1)' 2>$null
 if ($LASTEXITCODE -ne 0) {
@@ -26,7 +26,7 @@ if ($LASTEXITCODE -ne 0) {
     if ($LASTEXITCODE -ne 0) { throw 'Could not install Python dependencies.' }
 }
 & $Python src/setup.py
-if ($LASTEXITCODE -ne 0) { throw 'local-finance-tracker setup did not complete.' }
+if ($LASTEXITCODE -ne 0) { throw 'Coin setup did not complete.' }
 
 Start-Process 'http://127.0.0.1:8765'
 & $Python src/web.py

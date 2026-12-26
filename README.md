@@ -1,6 +1,6 @@
-# local-finance-tracker
+# Coin
 
-local-finance-tracker is a local-first NatWest transaction tracker. It imports NatWest CSV statements into SQLite, suggests categories locally, and provides a browser-based dashboard and review workflow. Statement files, classifications, and reports stay on the machine running the app.
+Coin is a local-first NatWest transaction tracker. It imports NatWest CSV statements into SQLite, suggests categories locally, and provides a browser-based dashboard and review workflow. Statement files, classifications, and reports stay on the machine running the app.
 
 ## Current portability
 
@@ -16,7 +16,7 @@ You need Python 3.10 or newer. The recommended first run is to use the launcher 
 - Windows: double-click `run_tracker.bat`.
 - Linux: run `./run_tracker.sh` from a terminal. If needed, first allow execution with `chmod +x run_tracker.sh`.
 
-On first launch, the script creates a Python virtual environment, installs the pinned Python dependencies, prepares the local data folders and database, and starts the app. It opens <http://127.0.0.1:8765> in a browser when possible. Keep the launcher window open while using local-finance-tracker; close it or press Control-C to stop the service. Setup is safe to repeat and does not replace an existing database.
+On first launch, the script creates a Python virtual environment, installs the pinned Python dependencies, prepares the local data folders and database, and starts the app. It opens <http://127.0.0.1:8765> in a browser when possible. Keep the launcher window open while using Coin; close it or press Control-C to stop the service. Setup is safe to repeat and does not replace an existing database.
 
 The equivalent manual setup is:
 
@@ -29,15 +29,15 @@ python3 -m venv .venv
 
 On Windows, use `.venv\Scripts\python.exe` in place of `./.venv/bin/python`.
 
-`src/setup.py` can also be run directly. It creates `data/`, `inbox/`, `archived/`, and `rejected/`; creates a fresh database from the current schema; or applies pending migrations to an existing local-finance-tracker database. It never replaces an existing database. Back up the database before moving between app versions. Older databases without migration history are upgraded only when their schema can be identified safely.
+`src/setup.py` can also be run directly. It creates `data/`, `inbox/`, `archived/`, and `rejected/`; creates a fresh database from the current schema; or applies pending migrations to an existing Coin database. It never replaces an existing database. Back up the database before moving between app versions. Older databases without migration history are upgraded only when their schema can be identified safely.
 
 On macOS, the optional native app in `~/Applications` can be rebuilt with `build_macos_app.command`; it requires Xcode command-line tools and macOS 13 or newer. The launch scripts and Python server are the cross-platform route.
 
 ## First-run onboarding
 
-If you start `src/web.py` before a database exists, local-finance-tracker shows a local setup page. Choose **Create my database** to initialize an empty database on this computer. The setup page does not upload or import financial information.
+If you start `src/web.py` before a database exists, Coin shows a local setup page. Choose **Create my database** to initialize an empty database on this computer. The setup page does not upload or import financial information.
 
-After setup, import your own NatWest CSV statements. The initial database includes the standard local-finance-tracker categories. If you have a CSV of previously categorized transactions, you can optionally import it as local training history before importing statements:
+After setup, import your own NatWest CSV statements. The initial database includes the standard Coin categories. If you have a CSV of previously categorized transactions, you can optionally import it as local training history before importing statements:
 
 ```sh
 ./.venv/bin/python src/import_training.py /path/to/your/categorized-history.csv --commit
@@ -66,12 +66,12 @@ The importer validates the expected NatWest columns and date/value formats, dete
 
 ## Local data and backups
 
-- Database: `data/local-finance-tracker.sqlite`
+- Database: `data/coin.sqlite`
 - New statements: `inbox/`
 - Processed statements: `archived/`
 - Rejected statements and parser notes: `rejected/`
 
-These paths are ignored by Git. Back up the SQLite database and statement folders to a secure local or encrypted destination. To make a consistent copy, stop local-finance-tracker first, then copy `data/local-finance-tracker.sqlite` and, if you need the originals, `inbox/` and `archived/`. To restore on a new machine, install the same local-finance-tracker version, run setup once, stop the app, replace its empty `data/local-finance-tracker.sqlite` with your backup, then run the launcher again so pending migrations can be applied. Keep a second backup before restoring or upgrading. Avoid syncing financial data to a shared or public cloud folder. Do not send someone your live database or bank statements with the source code; another person should use their own data.
+These paths are ignored by Git. Back up the SQLite database and statement folders to a secure local or encrypted destination. To make a consistent copy, stop Coin first, then copy `data/coin.sqlite` and, if you need the originals, `inbox/` and `archived/`. To restore on a new machine, install the same Coin version, run setup once, stop the app, replace its empty `data/coin.sqlite` with your backup, then run the launcher again so pending migrations can be applied. Keep a second backup before restoring or upgrading. Avoid syncing financial data to a shared or public cloud folder. Do not send someone your live database or bank statements with the source code; another person should use their own data.
 
 ## Current boundaries
 
@@ -80,27 +80,46 @@ These paths are ignored by Git. Back up the SQLite database and statement folder
 - Model predictions are not silently accepted based on uncalibrated confidence scores.
 - The Apple Foundation Models bridge is a separate macOS-only evaluation experiment; it is not required by the app's normal Python runtime.
 
-## Optional NatWest Open Banking import
+## Automated NatWest Open Banking Sync (Synci / SimpleFIN)
 
-The experimental Enable Banking connector can retrieve booked NatWest transactions into the local database and review queue. It requires an Enable Banking production application linked to your own account, an HTTPS callback URL forwarded to `127.0.0.1:8766`, and OpenSSL. Production app registration asks for an app description, a data protection email address, and publicly reachable privacy-policy and terms URLs. Keep the Enable Banking private key outside this repository.
+`Coin` connects to UK **NatWest** through **Synci** (`synci.io`) using the standard **SimpleFIN** protocol (read-only OAuth inside the NatWest app; no bank credentials ever touch `Coin` or any cloud AI).
 
-Set the application ID and the full path to its private key in your shell environment:
+### 1. Set up Synci & claim your Setup Token
 
-```sh
-export LFT_ENABLE_BANKING_APP_ID="your-application-id"
-export LFT_ENABLE_BANKING_PRIVATE_KEY="$HOME/path/to/enable-banking-private-key.pem"
-chmod 600 "$LFT_ENABLE_BANKING_PRIVATE_KEY"
-```
-
-From the project folder, run the first-time bank consent flow, then import transactions:
+1. Create an account on [synci.io](https://synci.io) and choose the **Basic** plan (14-day free trial, ~€23.99/year).
+2. Add your **NatWest (UK)** bank connection and approve read-only access in the NatWest app.
+3. Add a **SimpleFIN** destination in Synci, select your NatWest account(s), and copy the one-time **Setup Token** (Base64 string).
+4. Exchange the Setup Token locally (stores the credentialed Access URL at `~/.config/coin/synci.json` with `chmod 600`, outside `~/Documents` and iCloud):
 
 ```sh
-export LFT_ENABLE_BANKING_REDIRECT_URL="https://your-tunnel.trycloudflare.com/callback"
-./.venv/bin/python src/enable_banking.py authorize
-./.venv/bin/python src/enable_banking.py sync
+./.venv/bin/python src/synci_sync.py claim
 ```
 
-Install the tunnel tool once with `brew install cloudflared` on macOS. Before `authorize`, start a Cloudflare Quick Tunnel in another terminal window with `cloudflared tunnel --url http://127.0.0.1:8766`. Register the HTTPS URL it prints, with `/callback` appended, in Enable Banking and set that same URL as `LFT_ENABLE_BANKING_REDIRECT_URL`. Keep the tunnel running until authorisation finishes, then stop it with Control-C; transaction sync calls Enable Banking directly and do not use the tunnel. Quick Tunnels use a temporary hostname, so a newly started tunnel may need to be registered again when you renew consent. Consent/session details are saved under the ignored `data/` folder with owner-only file permissions. `sync` requests the most recent 90 days, imports booked entries only, and avoids repeats using bank entry references where supplied and transaction fingerprints otherwise. New rows enter the normal review queue. Bank background-fetch limits apply; this is intended for a once-daily sync, not real-time updates. Re-run `authorize` when consent expires.
+### 2. Verify account linking, preview, and sync
+
+```sh
+./.venv/bin/python src/synci_sync.py accounts                                    # List Synci accounts
+./.venv/bin/python src/synci_sync.py sync --dry-run                              # Preview matches & new rows (no DB writes)
+./.venv/bin/python src/synci_sync.py sync                                        # Import settled GBP transactions
+./.venv/bin/python src/synci_sync.py status                                      # JSON status, runs & alerts
+```
+
+If you have multiple accounts and want to explicitly link a Synci account ID to an existing local CSV account:
+
+```sh
+./.venv/bin/python src/synci_sync.py link-account <synci_id> "'601234-12345678"
+```
+
+### 3. Automated scheduling & alerts
+
+- **While `Coin` is open:** `src/web.py` checks for scheduled syncs automatically (every 12h) and shows status, recent runs, and a **sync now** button on `/imports`, plus a persistent alert banner on all pages for errors or expired consent.
+- **Background `launchd` job (08:00 & 19:00 daily):** Run `./install_bank_sync.command` (or `./uninstall_bank_sync.command` to remove). Note: macOS TCC may block a standalone `launchd` Python agent from reading `~/Documents`; if `data/bank-sync.err.log` shows `Operation not permitted`, rely on the built-in scheduler inside `~/Applications/Coin.app`.
+
+---
+
+## Legacy: Enable Banking (EEA / own-license FCA only)
+
+`src/enable_banking.py` remains available for EU/EEA accounts or users holding their own UK FCA AISP licence (Enable Banking's free Restricted Mode only covers EEA PSD2 banks, not UK NatWest).
 
 ### Publish the Enable Banking information pages
 

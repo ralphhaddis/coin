@@ -1,5 +1,5 @@
 (() => {
-  const storageKey = "local-finance-tracker.pending-categories.v1";
+  const storageKey = "coin.pending-categories.v1";
   const readPending = () => {
     try { return JSON.parse(sessionStorage.getItem(storageKey) || "{}"); }
     catch (_) { return {}; }
@@ -365,5 +365,206 @@
     const count = Math.max(0, Number(counter.dataset.pendingCount || 0) + change);
     counter.dataset.pendingCount = String(count);
     counter.textContent = `/${count} waiting`;
+  }
+
+  const pollBankSyncStatus = async () => {
+    const panel = document.querySelector("[data-bank-sync-panel]");
+    const state = document.querySelector("[data-bank-sync-state]");
+    const button = document.querySelector("[data-bank-sync-form] button");
+    try {
+      const response = await fetch("/bank-sync/status", { headers: { "Accept": "application/json" } });
+      if (!response.ok) return;
+      const status = await response.json();
+      if (status.running) {
+        if (state) state.textContent = "syncing…";
+        window.setTimeout(pollBankSyncStatus, 1500);
+        return;
+      }
+      if (panel) panel.dataset.bankRunning = "false";
+      if (button) {
+        button.disabled = false;
+        button.textContent = "sync now";
+      }
+      location.reload();
+    } catch (_) {
+      if (state) state.textContent = "status check failed";
+    }
+  };
+
+  document.querySelectorAll("[data-bank-sync-form]").forEach((form) => {
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const button = form.querySelector("button");
+      const state = form.querySelector("[data-bank-sync-state]");
+      if (button) {
+        button.disabled = true;
+        button.innerHTML = '<span class="loading-spinner" aria-hidden="true"></span> Syncing…';
+      }
+      if (state) state.textContent = "starting…";
+      try {
+        const response = await fetch("/bank-sync", {
+          method: "POST",
+          body: encodeControls(form),
+          headers: { "Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded" }
+        });
+        const result = await response.json();
+        if (!response.ok || !result.ok) throw new Error(result.error || "Could not start sync");
+        window.setTimeout(pollBankSyncStatus, 1200);
+      } catch (error) {
+        if (button) {
+          button.disabled = false;
+          button.textContent = "sync now";
+        }
+        if (state) state.textContent = `error: ${error.message}`;
+      }
+    });
+  });
+
+  if (document.querySelector("[data-bank-sync-panel][data-bank-running='true']")) {
+    window.setTimeout(pollBankSyncStatus, 1500);
+  }
+
+  document.querySelectorAll("[data-dismiss-alert-form]").forEach((form) => {
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      try {
+        const response = await fetch("/bank-sync/alerts/dismiss", {
+          method: "POST",
+          body: encodeControls(form),
+          headers: { "Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded" }
+        });
+        if (response.ok) form.closest("[data-alert-key]")?.remove();
+      } catch (_) { /* Fallback handled on next page load. */ }
+    });
+  });
+
+  const totalEl = document.querySelector("[data-total-spending-value]");
+  const categoryRows = Array.from(document.querySelectorAll("[data-category-details]"));
+  if (totalEl && categoryRows.length > 0) {
+    const excludedStorageKey = "coin.excluded-categories.v1";
+    const rangeKey = `${categoryRows[0].dataset.period || "month"}:${categoryRows[0].dataset.date || ""}`;
+    const baseTotalPence = Number(totalEl.dataset.baseTotalPence || 0);
+    const summaryEl = document.querySelector("[data-excluded-summary]");
+    const noteEl = document.querySelector("[data-excluded-note]");
+    const resetBtn = document.querySelector("[data-reset-excluded]");
+
+    const formatMoney = (pence) => `£${(pence / 100).toLocaleString("en-GB", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })}`;
+
+    const readAllExcluded = () => {
+      try {
+        const parsed = JSON.parse(sessionStorage.getItem(excludedStorageKey) || "{}");
+        return parsed && typeof parsed === "object" ? parsed : {};
+      } catch (_) {
+        return {};
+      }
+    };
+
+    const writeExcludedIds = (ids) => {
+      const store = readAllExcluded();
+      if (ids.size > 0) store[rangeKey] = Array.from(ids);
+      else delete store[rangeKey];
+      try { sessionStorage.setItem(excludedStorageKey, JSON.stringify(store)); }
+      catch (_) { /* Exclusion still works in-memory when storage is unavailable. */ }
+    };
+
+    const initialStore = readAllExcluded();
+    const validIds = new Set(categoryRows.map((row) => row.dataset.categoryId));
+    const excludedIds = new Set(
+      Array.isArray(initialStore[rangeKey])
+        ? initialStore[rangeKey].map(String).filter((id) => validIds.has(id))
+        : []
+    );
+
+    const overallMax = Math.max(
+      1,
+      ...categoryRows.map((row) => Number(row.dataset.categoryTotalPence || 0))
+    );
+
+    const applyExclusions = () => {
+      let excludedPence = 0;
+      const excludedNames = [];
+      let maxIncluded = 0;
+
+      categoryRows.forEach((row) => {
+        const id = row.dataset.categoryId;
+        const pence = Number(row.dataset.categoryTotalPence || 0);
+        if (excludedIds.has(id)) {
+          excludedPence += pence;
+          excludedNames.push(row.dataset.categoryName || "Category");
+        } else if (pence > maxIncluded) {
+          maxIncluded = pence;
+        }
+      });
+
+      const scaleBase = maxIncluded > 0 ? maxIncluded : overallMax;
+      categoryRows.forEach((row) => {
+        const id = row.dataset.categoryId;
+        const name = row.dataset.categoryName || "Category";
+        const pence = Number(row.dataset.categoryTotalPence || 0);
+        const isExcluded = excludedIds.has(id);
+        row.classList.toggle("category-excluded", isExcluded);
+
+        const toggleBtn = row.querySelector("[data-category-toggle]");
+        if (toggleBtn) {
+          const label = isExcluded ? `Include ${name} in total` : `Exclude ${name} from total`;
+          toggleBtn.setAttribute("aria-pressed", isExcluded ? "true" : "false");
+          toggleBtn.setAttribute("title", label);
+          toggleBtn.setAttribute("aria-label", label);
+        }
+
+        const fill = row.querySelector("[data-bar-fill]");
+        if (fill && !isExcluded) {
+          fill.style.width = `${Math.max(3, Math.round((100 * pence) / scaleBase))}%`;
+        }
+      });
+
+      totalEl.textContent = formatMoney(Math.max(0, baseTotalPence - excludedPence));
+      if (summaryEl && noteEl) {
+        if (excludedNames.length > 0) {
+          noteEl.textContent = `excluding ${excludedNames.join(", ")} (−${formatMoney(excludedPence)})`;
+          summaryEl.hidden = false;
+        } else {
+          noteEl.textContent = "";
+          summaryEl.hidden = true;
+        }
+      }
+    };
+
+    const toggleCategory = (id) => {
+      if (!id) return;
+      if (excludedIds.has(id)) excludedIds.delete(id);
+      else excludedIds.add(id);
+      writeExcludedIds(excludedIds);
+      applyExclusions();
+    };
+
+    categoryRows.forEach((row) => {
+      const btn = row.querySelector("[data-category-toggle]");
+      if (!btn) return;
+      btn.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        toggleCategory(row.dataset.categoryId);
+      });
+      btn.addEventListener("keydown", (event) => {
+        if (event.key !== " " && event.key !== "Enter") return;
+        event.preventDefault();
+        event.stopPropagation();
+        toggleCategory(row.dataset.categoryId);
+      });
+    });
+
+    if (resetBtn) {
+      resetBtn.addEventListener("click", () => {
+        excludedIds.clear();
+        writeExcludedIds(excludedIds);
+        applyExclusions();
+      });
+    }
+
+    applyExclusions();
   }
 })();

@@ -1,8 +1,8 @@
 # Apple Foundation Model experiment
 
-This standalone Swift command-line bridge evaluates Apple's Foundation Models on transaction descriptions without connecting the model to the local-finance-tracker importer or writing to the database. It supports the on-device general and content-tagging models and Apple's Private Cloud Compute (PCC) model. The evaluator limits choices to categories represented in the training split, adds transaction-specific category guidance, and can retrieve nearby labelled examples.
+This standalone Swift command-line bridge evaluates Apple's Foundation Models on transaction descriptions without connecting the model to the Coin importer or writing to the database. It supports the on-device general and content-tagging models and Apple's Private Cloud Compute (PCC) model. The evaluator limits choices to categories represented in the training split, adds transaction-specific category guidance, and can retrieve nearby labelled examples.
 
-The Python evaluation command uses a chronological split and reads the SQLite database read-only. Before either model is used, it applies exact transaction lookup and a conservative cleaned-merchant lookup (at least two training examples with 95% agreement). It then compares Apple's predictions with local-finance-tracker's TF-IDF character n-gram plus logistic-regression classifier on the same remaining held-out rows. It reports model-only and full-pipeline accuracy, macro F1, per-category precision/recall, common confusions, and latency. A row-by-row review CSV is written under ignored `data/`.
+The Python evaluation command uses a chronological split and reads the SQLite database read-only. Before either model is used, it applies exact transaction lookup and a conservative cleaned-merchant lookup (at least two training examples with 95% agreement). It then compares Apple's predictions with Coin's TF-IDF character n-gram plus logistic-regression classifier on the same remaining held-out rows. It reports model-only and full-pipeline accuracy, macro F1, per-category precision/recall, common confusions, and latency. A row-by-row review CSV is written under ignored `data/`.
 
 Transaction descriptions and the selected few-shot examples are sent to the Swift process. For `--model pcc`, those prompt contents leave the Mac and are sent to Apple's Private Cloud Compute service. The evaluation script opens the SQLite database read-only. It does not update categories, training examples, or imported transactions.
 
@@ -12,12 +12,12 @@ Transaction descriptions and the selected few-shot examples are sent to the Swif
 - Apple Intelligence enabled and the Foundation Model available on the Mac.
 - Xcode 27 or newer with the macOS 27 SDK and Swift 6.2+.
 - PCC use requires Apple's managed `com.apple.developer.private-cloud-compute` entitlement on the signed executable.
-- local-finance-tracker's Python environment and labelled training examples in its local SQLite database.
+- Coin's Python environment and labelled training examples in its local SQLite database.
 
 Check runtime availability and run one real inference (the check classifies a synthetic rent transaction):
 
 ```bash
-cd "/path/to/local-finance-tracker"
+cd "/path/to/Coin"
 swift run --package-path experiments/apple-foundation-model apple-model-bridge --check
 ```
 

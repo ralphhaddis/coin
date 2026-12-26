@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare Apple Foundation Models with local-finance-tracker's local classifier on a date holdout."""
+"""Compare Apple Foundation Models with Coin's local classifier on a date holdout."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 from collections import Counter, defaultdict
+from contextlib import closing
 from pathlib import Path
 
 from sklearn.metrics import accuracy_score, classification_report, confusion_matrix, f1_score
@@ -22,7 +23,7 @@ from evaluate_classifier import chronological_split, transaction_key
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_DATABASE = PROJECT_ROOT / "data" / "local-finance-tracker.sqlite"
+DEFAULT_DATABASE = PROJECT_ROOT / "data" / "coin.sqlite"
 BRIDGE_PACKAGE = PROJECT_ROOT / "experiments" / "apple-foundation-model"
 OUTPUT_CSV = PROJECT_ROOT / "data" / "apple-model-enhanced-evaluation.csv"
 
@@ -103,8 +104,10 @@ def main() -> int:
         return 2
 
     try:
-        with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
+        with closing(sqlite3.connect(database, timeout=15)) as connection:
             connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA busy_timeout = 15000")
+            connection.execute("PRAGMA query_only = ON")
             rows = connection.execute(
                 """SELECT e.transaction_date, COALESCE(t.transaction_type, '') AS transaction_type,
                           e.description,
@@ -211,7 +214,7 @@ def main() -> int:
         apple_predictions = [row["category"] for row in results]
         scored_categories = sorted(set(y_true) | set(baseline_predictions) | set(apple_predictions))
 
-        print("local-finance-tracker Apple Foundation Model evaluation")
+        print("Coin Apple Foundation Model evaluation")
         print("=" * 39)
         print(f"Model: {args.model}; date cutoff: {cutoff}")
         print(f"Training rows: {len(effective_train_rows)}; held-out rows: {len(test_rows)}")

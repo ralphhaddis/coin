@@ -1,6 +1,6 @@
 #!/bin/zsh
-LFT_PROJECT="$(cd "$(dirname "$0")" && pwd)"
-cd "$LFT_PROJECT" || exit 1
+COIN_PROJECT="$(cd "$(dirname "$0")" && pwd)"
+cd "$COIN_PROJECT" || exit 1
 
 PYTHON="./.venv/bin/python"
 if [[ ! -x "$PYTHON" ]]; then
@@ -13,7 +13,7 @@ if [[ ! -x "$PYTHON" ]]; then
 fi
 
 if ! "$PYTHON" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'; then
-  echo "local-finance-tracker requires Python 3.10 or newer. Recreate .venv with a supported Python version."
+  echo "Coin requires Python 3.10 or newer. Recreate .venv with a supported Python version."
   read -r "?Press Return to close..."
   exit 1
 fi

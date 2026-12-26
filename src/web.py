@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run local-finance-tracker's local dashboard and watched-folder service."""
+"""Run Coin's local dashboard and watched-folder service."""
 
 from __future__ import annotations
 
@@ -8,30 +8,41 @@ import gzip
 import html
 import json
 import os
-import re
 import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import uuid
-from functools import lru_cache
-from difflib import SequenceMatcher
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse
 
+import bank_sync_core
 from classifier_service import MODEL_NAME, TrainingDataUnavailableError, predict_many, train_from_database
-from description_cleaner import clean_description
-from import_natwest import apply_merchant_training_matches
+import enable_banking
+from import_natwest import apply_merchant_training_matches, money
+from review_clustering import (
+    review_group_compatible,
+    review_group_key,
+    review_group_title,
+    review_grouping_key,
+    review_location,
+    review_merchant_groups_compatible,
+    review_merchant_similarity,
+)
+import synci_sync
 from review_model_errors import classify_holdout, record_label, undo_label
-from review_transactions import add_or_update_training_example, apply_exact_training_matches, normalise, save_choice
+from review_transactions import add_or_update_training_example, apply_exact_training_matches, save_choice
 from watcher import ACTIVITY, ARCHIVED, INBOX, REJECTED, scan_once, start_watcher
 
 
 ROOT = Path(__file__).resolve().parent.parent
-DATABASE = ROOT / "data" / "local-finance-tracker.sqlite"
-PORT = int(os.environ.get("LFT_PORT", "8765"))
+DATABASE = ROOT / "data" / "coin.sqlite"
+PORT = int(os.environ.get("COIN_PORT", "8765"))
 PAGE_SIZE = 60
 CATEGORY_COLORS = {
     "groceries": "#9bd49a",
@@ -52,10 +63,6 @@ CATEGORY_COLORS = {
 
 def esc(value: object) -> str:
     return html.escape("" if value is None else str(value), quote=True)
-
-
-def money(pence: int | None) -> str:
-    return f"£{(pence or 0) / 100:,.2f}"
 
 
 def money_number(pence: int | None) -> str:
@@ -118,152 +125,251 @@ def category_edit_form(
     )
 
 
-def review_group_key(description: str, amount_pence: int | None) -> tuple[str, int]:
-    """Use the model's merchant cleanup plus payment direction as the review group key."""
-    merchant = clean_description(description)
-    direction = -1 if (amount_pence or 0) < 0 else 1 if (amount_pence or 0) > 0 else 0
-    return normalise(merchant or description), direction
-
-
-def review_group_title(description: str) -> str:
-    return clean_description(description).title() or description
-
-
-@lru_cache(maxsize=4096)
-def review_location(description: str) -> str:
-    """Extract the trailing place text commonly found in card statement descriptions."""
-    if not re.match(r"^\s*\d{3,6}\s+\d{1,2}[A-Z]{3}\d{2}", description or "", flags=re.IGNORECASE):
-        return ""
-    parts = [part.strip() for part in (description or "").split(",") if part.strip()]
-    if len(parts) < 2:
-        return ""
-    place = re.sub(r"\b(?:GB|UK|US|IE)\b", " ", parts[-1], flags=re.IGNORECASE)
-    place = re.sub(r"\b\d+\b", " ", place)
-    words = [word for word in re.findall(r"[A-Za-z]{3,}", place.casefold())
-             if word not in {"online", "mobile", "internet", "telephone", "payment", "purchase", "contactless", "card"}]
-    return " ".join(words)
-
-
-def review_grouping_key(row: sqlite3.Row) -> tuple[object, ...]:
-    """Strict baseline: cleaned merchant, model category, and payment direction match."""
-    direction = -1 if (row["amount_pence"] or 0) < 0 else 1 if (row["amount_pence"] or 0) > 0 else 0
-    merchant = normalise(clean_description(row["raw_description"]) or row["raw_description"])
-    return ("merchant", merchant, direction, row["category_id"])
-
-
-_MERCHANT_NOISE = {"the", "ltd", "limited", "plc", "llp", "inc", "uk", "gb", "store", "stores", "market", "markets", "mkts", "s"}
 _review_page_cache_lock = threading.Lock()
-_review_page_cache_signature: tuple[int, int, str] | None = None
+_review_page_cache_signature: tuple[object, ...] | None = None
 _review_page_cache_html = ""
+_bank_sync_lock = threading.Lock()
+_bank_sync_running = False
+_bank_sync_last_error: str | None = None
+_bank_scheduler_thread: threading.Thread | None = None
+_bank_status_cache_lock = threading.Lock()
+_bank_status_cache_ts: float = 0.0
+_bank_status_cache_db: Path | None = None
+_bank_status_cache_value: dict[str, object] | None = None
+_BANK_STATUS_CACHE_TTL = 2.0
 
 
-@lru_cache(maxsize=4096)
-def _merchant_features(description: str) -> tuple[str, frozenset[str]]:
-    tokens = tuple(
-        token for token in re.findall(r"[a-z0-9]+", clean_description(description).casefold())
-        if token not in _MERCHANT_NOISE and not re.search(r"\d{3,}", token)
+@contextmanager
+def db() -> Iterator[sqlite3.Connection]:
+    connection = sqlite3.connect(DATABASE, timeout=15)
+    connection.row_factory = sqlite3.Row
+    try:
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA busy_timeout=15000")
+        yield connection
+        connection.commit()
+    except Exception:
+        try:
+            connection.rollback()
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        connection.close()
+
+
+def _review_cache_signature(connection: sqlite3.Connection) -> tuple[object, ...]:
+    db_stat = DATABASE.stat()
+    wal_path = DATABASE.with_name(DATABASE.name + "-wal")
+    wal_sig = (0, 0)
+    if wal_path.exists():
+        try:
+            wst = wal_path.stat()
+            wal_sig = (wst.st_mtime_ns, wst.st_size)
+        except OSError:
+            pass
+    tx_state = connection.execute(
+        """SELECT COUNT(*), COALESCE(MAX(transaction_id), 0),
+                  SUM(CASE WHEN review_required=1 OR category_id IS NULL THEN 1 ELSE 0 END),
+                  COALESCE(SUM(COALESCE(category_id, 0)), 0)
+           FROM transactions"""
+    ).fetchone()
+    return (
+        db_stat.st_mtime_ns,
+        db_stat.st_size,
+        wal_sig[0],
+        wal_sig[1],
+        int(tx_state[0]),
+        int(tx_state[1]),
+        int(tx_state[2] or 0),
+        int(tx_state[3]),
+        date.today().isoformat(),
     )
-    return " ".join(tokens), frozenset(tokens)
 
 
-@lru_cache(maxsize=32768)
-def _merchant_feature_similarity(
-    left_name: str, left_tokens: tuple[str, ...], right_name: str, right_tokens: tuple[str, ...]
-) -> float:
-    if not left_name or not right_name:
-        return 0.0
-    left_set, right_set = set(left_tokens), set(right_tokens)
-    token_overlap = len(left_set & right_set) / len(left_set | right_set)
-    matcher = SequenceMatcher(None, left_name, right_name, autojunk=False)
-    # quick_ratio is an upper bound for ratio(). Skip the more expensive matching
-    # blocks calculation whenever the pair cannot reach even the lower threshold.
-    if 0.7 * matcher.quick_ratio() + 0.3 * token_overlap < 0.55:
-        return 0.0
-    character_similarity = matcher.ratio()
-    return 0.7 * character_similarity + 0.3 * token_overlap
+def _format_relative_age(iso_ts: str | None) -> str:
+    if not iso_ts:
+        return "never"
+    parsed = bank_sync_core.parse_iso_dt(iso_ts)
+    if parsed is None:
+        return str(iso_ts)[:16]
+    seconds = max(0, int((bank_sync_core.utc_now() - parsed).total_seconds()))
+    if seconds < 60:
+        return "just now"
+    if seconds < 3600:
+        return f"{seconds // 60}m ago"
+    if seconds < 86_400:
+        return f"{seconds // 3600}h ago"
+    return f"{seconds // 86_400}d ago"
 
 
-def review_merchant_similarity(left: str, right: str) -> float:
-    """Compare cleaned business names, discounting common legal and outlet suffixes."""
-    left_name, left_set = _merchant_features(left)
-    right_name, right_set = _merchant_features(right)
-    left_key = (left_name, tuple(sorted(left_set)))
-    right_key = (right_name, tuple(sorted(right_set)))
-    if right_key < left_key:
-        left_name, left_key, right_name, right_key = right_name, right_key, left_name, left_key
-    return _merchant_feature_similarity(left_name, left_key[1], right_name, right_key[1])
+def _active_bank_provider() -> str | None:
+    if synci_sync.is_configured():
+        return "synci"
+    if enable_banking.is_configured():
+        return "enable_banking"
+    return None
 
 
-def review_group_compatible(rows: list[sqlite3.Row]) -> bool:
-    """Validate a group by category, payment direction, and merchant-name similarity."""
-    if not rows:
-        return False
-    exact_keys = {review_grouping_key(row) for row in rows}
-    if len(exact_keys) == 1:
-        return True
-    categories = {row["category_id"] for row in rows}
-    directions = {-1 if (row["amount_pence"] or 0) < 0 else 1 if (row["amount_pence"] or 0) > 0 else 0 for row in rows}
-    if len(categories) != 1 or None in categories or len(directions) != 1:
-        return False
-    for index, left in enumerate(rows):
-        for right in rows[index + 1:]:
-            if not review_pair_compatible(left, right):
-                return False
+def _invalidate_bank_status_cache() -> None:
+    global _bank_status_cache_ts, _bank_status_cache_db, _bank_status_cache_value
+    with _bank_status_cache_lock:
+        _bank_status_cache_ts = 0.0
+        _bank_status_cache_db = None
+        _bank_status_cache_value = None
+
+
+def _bank_sync_snapshot(*, bypass_cache: bool = False) -> dict[str, object]:
+    global _bank_status_cache_ts, _bank_status_cache_db, _bank_status_cache_value
+    now_mono = time.monotonic()
+    if not bypass_cache:
+        with _bank_status_cache_lock:
+            if (
+                _bank_status_cache_value is not None
+                and _bank_status_cache_db == DATABASE
+                and (now_mono - _bank_status_cache_ts) < _BANK_STATUS_CACHE_TTL
+            ):
+                cached = dict(_bank_status_cache_value)
+                with _bank_sync_lock:
+                    cached["running"] = _bank_sync_running
+                    cached["last_thread_error"] = _bank_sync_last_error
+                return cached
+    provider = _active_bank_provider()
+    if provider == "synci":
+        status = synci_sync.get_sync_status(DATABASE)
+        status["provider"] = synci_sync.PROVIDER_NAME
+    else:
+        status = enable_banking.get_sync_status(DATABASE)
+        status["provider"] = "Enable Banking" if provider == "enable_banking" else "Synci (SimpleFIN)"
+    with _bank_status_cache_lock:
+        _bank_status_cache_ts = now_mono
+        _bank_status_cache_db = DATABASE
+        _bank_status_cache_value = dict(status)
+    with _bank_sync_lock:
+        status["running"] = _bank_sync_running
+        status["last_thread_error"] = _bank_sync_last_error
+    return status
+
+
+def _start_bank_sync(trigger: str = "manual", *, force: bool = False, backfill: bool = False) -> bool:
+    global _bank_sync_running, _bank_sync_last_error
+    with _bank_sync_lock:
+        if _bank_sync_running:
+            return False
+        _bank_sync_running = True
+        _bank_sync_last_error = None
+    _invalidate_bank_status_cache()
+
+    def _worker() -> None:
+        global _bank_sync_running, _bank_sync_last_error
+        try:
+            provider = _active_bank_provider()
+            if provider == "synci":
+                client = synci_sync.SynciClient(synci_sync.load_access_url())
+                report = synci_sync.sync(client, DATABASE, backfill=backfill, force=(force or backfill), trigger=trigger)
+            else:
+                app_id, key_path, key_pem_text = enable_banking.application_config()
+                client = enable_banking.Client(app_id, key_path, key_pem_text)
+                report = enable_banking.sync(client, DATABASE, force=(force or backfill), trigger=trigger)
+            if report.error_summary:
+                with _bank_sync_lock:
+                    _bank_sync_last_error = bank_sync_core.redact_secrets(report.error_summary, 300)
+        except Exception as exc:
+            with _bank_sync_lock:
+                _bank_sync_last_error = bank_sync_core.redact_secrets(str(exc), 300)
+        finally:
+            with _bank_sync_lock:
+                _bank_sync_running = False
+            _invalidate_bank_status_cache()
+
+    threading.Thread(target=_worker, name="bank-sync-worker", daemon=True).start()
     return True
 
 
-def review_pair_compatible(left: sqlite3.Row, right: sqlite3.Row) -> bool:
-    if left["category_id"] is None or left["category_id"] != right["category_id"]:
-        return False
-    left_direction = -1 if (left["amount_pence"] or 0) < 0 else 1 if (left["amount_pence"] or 0) > 0 else 0
-    right_direction = -1 if (right["amount_pence"] or 0) < 0 else 1 if (right["amount_pence"] or 0) > 0 else 0
-    if left_direction != right_direction:
-        return False
-    left_description = left["raw_description"]
-    right_description = right["raw_description"]
-    left_location = review_location(left_description)
-    same_location = bool(left_location and left_location == review_location(right_description))
-    threshold = 0.55 if same_location else 0.72
-    return review_merchant_similarity(left_description, right_description) >= threshold
+def _bank_scheduler_loop() -> None:
+    while True:
+        try:
+            if DATABASE.is_file() and _active_bank_provider() is not None:
+                status = _bank_sync_snapshot()
+                last_run = status.get("last_run")
+                should_sync = True
+                if isinstance(last_run, dict) and last_run.get("started_at"):
+                    last_dt = bank_sync_core.parse_iso_dt(str(last_run["started_at"]))
+                    if last_dt and (bank_sync_core.utc_now() - last_dt).total_seconds() < 12 * 3600:
+                        should_sync = False
+                if should_sync:
+                    _start_bank_sync(trigger="scheduled")
+        except Exception:
+            pass
+        threading.Event().wait(900)
 
 
-def review_merchant_groups_compatible(left: list[sqlite3.Row], right: list[sqlite3.Row]) -> bool:
-    """Compare merchant clusters conservatively when each exact merchant spans places."""
-    if not left or not right:
-        return False
-    left_description = left[0]["raw_description"]
-    right_description = right[0]["raw_description"]
-    left_location = review_location(left_description)
-    same_location = (
-        bool(left_location)
-        and all(review_location(row["raw_description"]) == left_location for row in left)
-        and all(review_location(row["raw_description"]) == left_location for row in right)
-    )
-    threshold = 0.55 if same_location else 0.72
-    return review_merchant_similarity(left_description, right_description) >= threshold
-
-
-def db() -> sqlite3.Connection:
-    connection = sqlite3.connect(DATABASE, timeout=15)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys=ON")
-    connection.execute("PRAGMA busy_timeout=15000")
-    return connection
+def start_bank_sync_scheduler() -> threading.Thread | None:
+    global _bank_scheduler_thread
+    if _active_bank_provider() is None:
+        return None
+    if _bank_scheduler_thread is None or not _bank_scheduler_thread.is_alive():
+        _bank_scheduler_thread = threading.Thread(
+            target=_bank_scheduler_loop, name="bank-sync-scheduler", daemon=True
+        )
+        _bank_scheduler_thread.start()
+    return _bank_scheduler_thread
 
 
 def categories(connection: sqlite3.Connection) -> list[sqlite3.Row]:
     return connection.execute("SELECT category_id,name,kind FROM categories WHERE name<>'Uncategorised' ORDER BY kind,name").fetchall()
 
 
-def shell(title: str, active: str, body: str, notice: str = "") -> str:
+def shell(title: str, active: str, body: str, notice: str = "", *, bank_status: dict[str, object] | None = None) -> str:
     nav = [("/", "Overview", "home"), ("/transactions", "Transactions", "transactions"),
            ("/review", "Review", "review"), ("/imports", "Imports", "imports"),
            ("/tools", "Tools", "tools")]
     links = "".join(f'<a class="navlink {"active" if key == active else ""}" href="{url}">{label}</a>' for url,label,key in nav)
     notice_html = f'<div class="notice" role="status" data-auto-dismiss>{esc(notice)}</div>' if notice else ""
-    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(title)} · local-finance-tracker</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head><body>
-      <header class="mast"><a class="brand" href="/">local-finance-tracker<span>/</span></a><nav>{links}</nav><span class="local"><i></i>local</span></header>
-      <main class="main">{notice_html}{body}<footer>{date.today().isoformat()} · sqlite · local</footer></main>
+    if bank_status is None:
+        bank_status = _bank_sync_snapshot()
+    alerts = bank_status.get("active_alerts") or []
+    alert_parts = []
+    for alert in alerts:
+        sev = str(alert.get("severity") or "info")
+        sev_class = "alert-error" if sev == "error" else ("alert-warn" if sev == "warn" else "alert-info")
+        key = str(alert.get("alert_key") or "")
+        alert_parts.append(
+            f'<div class="alert-banner {sev_class}" role="alert" data-alert-key="{esc(key)}">'
+            f'<div><strong>{esc(alert.get("title") or "Bank sync alert")}</strong> · {esc(alert.get("message") or "")}</div>'
+            f'<div class="alert-actions"><a class="button" href="/imports">details</a>'
+            f'<form method="post" action="/bank-sync/alerts/dismiss" data-dismiss-alert-form>'
+            f'<input type="hidden" name="alert_key" value="{esc(key)}">'
+            f'<button class="button button-quiet" type="submit">dismiss</button></form></div></div>'
+        )
+    alerts_html = "".join(alert_parts)
+
+    indicator_html = ""
+    if bank_status.get("configured") or bank_status.get("recent_runs") or alerts:
+        days_left = bank_status.get("days_until_expiry")
+        last_run = bank_status.get("last_run")
+        has_error = any(a.get("severity") == "error" for a in alerts) or (
+            isinstance(last_run, dict) and last_run.get("status") in {"auth_expired", "error", "offline"}
+        )
+        has_warn = (isinstance(days_left, int) and days_left <= 14) or any(a.get("severity") == "warn" for a in alerts)
+        ind_cls = "bank-indicator bank-error" if has_error else ("bank-indicator bank-warn" if has_warn else "bank-indicator")
+        if bank_status.get("running"):
+            ind_label = "bank: syncing…"
+        elif isinstance(days_left, int) and days_left <= 0:
+            ind_label = "bank: expired"
+        elif has_error:
+            ind_label = "bank: error"
+        elif isinstance(days_left, int) and days_left <= 14:
+            ind_label = f"bank: {days_left}d left"
+        elif isinstance(last_run, dict):
+            ind_label = f"bank: {_format_relative_age(last_run.get('finished_at') or last_run.get('started_at'))}"
+        else:
+            ind_label = "bank: ready"
+        indicator_html = f'<a class="{ind_cls}" href="/imports"><i></i>{esc(ind_label)}</a>'
+
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{esc(title)} · Coin</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head><body>
+      <header class="mast"><a class="brand" href="/">Coin<span>/</span></a><nav>{links}</nav><div class="mast-status">{indicator_html}<span class="local"><i></i>local</span></div></header>
+      <main class="main">{alerts_html}{notice_html}{body}<footer>{date.today().isoformat()} · sqlite · local</footer></main>
       </body></html>"""
 
 
@@ -326,9 +432,10 @@ def dashboard(period: str = "month", anchor_text: str = "") -> str:
     max_total = max([row["total"] for row in breakdown], default=1) or 1
     bars = "".join(
         f'''<details class="category-detail" data-category-details data-category-id="{row["category_id"]}"
+             data-category-name="{esc(row["name"])}" data-category-total-pence="{row["total"]}"
              data-period="{period}" data-date="{anchor.isoformat()}" style="--category-color:{category_color(row["name"])}">
-          <summary><span class="category-name"><i></i>{esc(row["name"])}</span>
-            <span class="bartrack"><span class="barfill" style="width:{max(3,round(100*row["total"]/max_total))}%"></span></span>
+          <summary><span class="category-name"><button type="button" class="category-swatch" data-category-toggle aria-pressed="false" title="Exclude {esc(row["name"])} from total" aria-label="Exclude {esc(row["name"])} from total"></button><span class="category-label">{esc(row["name"])}</span></span>
+            <span class="bartrack"><span class="barfill" data-bar-fill style="width:{max(3,round(100*row["total"]/max_total))}%"></span></span>
             <strong class="barvalue">{money(row["total"])}</strong>
             <small>{row["n"]} transaction{"s" if row["n"] != 1 else ""}</small>
           </summary><div class="category-transactions" data-category-transactions data-loaded="false"><small>Open to view transactions</small></div>
@@ -356,7 +463,7 @@ def dashboard(period: str = "month", anchor_text: str = "") -> str:
     date_form = "" if period == "all" else f'<form method="get" action="/"><input type="hidden" name="period" value="{period}"><input type="date" name="date" value="{anchor.isoformat()}" max="{period_ceiling}" aria-label="Choose a date"><button type="submit">go</button></form>'
     tr = "".join(f'<tr><td>{esc(r["transaction_date"])}</td><td class="merchant">{esc(r["raw_description"])}</td><td>{esc(r["account_name"])}</td><td>{category_tag(r["category"] or "Uncategorised")}</td><td class="amount {"negative" if r["amount_pence"]<0 else "positive"}">{money_number(r["amount_pence"])}</td></tr>' for r in recent)
     body = f"""<div class="page-head"><h1>Overview</h1><div class="range-tools"><div class="segmented">{periods}</div><div class="range-picker">{previous_link}<strong>{range_label}</strong>{next_link}{date_form}</div></div></div>
-      <section class="stats overview-stats"><div class="total-spending"><small>Total spending · {esc(range_label)}</small><strong>{money(stats["spend"])}</strong></div><div><small>to review</small><strong><a href="/review">{stats["pending"] or 0}</a></strong></div></section>
+      <section class="stats overview-stats"><div class="total-spending"><small>Total spending · {esc(range_label)}</small><strong data-total-spending-value data-base-total-pence="{stats["spend"]}">{money(stats["spend"])}</strong><div class="excluded-summary" data-excluded-summary hidden><small data-excluded-note></small><button type="button" class="link-reset" data-reset-excluded>reset</button></div></div><div><small>to review</small><strong><a href="/review">{stats["pending"] or 0}</a></strong></div></section>
       <section class="panel"><div class="panel-head"><h2>Categories</h2><a href="/transactions">all transactions →</a></div>{bars}</section>
       <section class="panel"><div class="panel-head"><h2>Recent</h2><a href="/transactions">browse →</a></div><div class="table-wrap"><table><thead><tr><th>Date</th><th>Description</th><th>Account</th><th>Category</th><th class="right">Amount (£)</th></tr></thead><tbody>{tr or '<tr><td colspan="5" class="empty">No transactions</td></tr>'}</tbody></table></div></section>"""
     return shell("Overview", "home", body)
@@ -572,7 +679,18 @@ def imports_page(notice: str = "") -> str:
     events = []
     if ACTIVITY.exists():
         try:
-            events = [json.loads(line) for line in ACTIVITY.read_text(encoding="utf-8").splitlines()[-8:]]
+            with ACTIVITY.open("rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                start = max(0, size - 16384)
+                fh.seek(start)
+                chunk = fh.read().decode("utf-8", errors="replace")
+            lines = chunk.splitlines()
+            if start > 0 and lines:
+                lines = lines[1:]
+            for line in lines[-8:]:
+                if line.strip():
+                    events.append(json.loads(line))
         except (OSError, json.JSONDecodeError):
             events = []
     inbox_rows = "".join(
@@ -587,9 +705,71 @@ def imports_page(notice: str = "") -> str:
     rejected_panel = (f'<section class="panel"><h2>Rejected</h2><div class="table-wrap"><table><thead><tr><th>File</th><th>Reason</th></tr></thead><tbody>{"".join(rejected_rows)}</tbody></table></div></section>'
                       if rejected_rows else "")
     import_rows = "".join(f'<tr><td>{esc(r["imported_at"])}</td><td class="merchant">{esc(r["filename"])}</td><td>{r["row_count"]}</td><td>{r["needs_review"]}</td></tr>' for r in imports) or '<tr><td colspan="4" class="empty">No statements imported yet.</td></tr>'
-    activity = "".join(f'<li><span class="activity-dot"></span><b>{esc(e.get("event"))}</b> · {esc(e.get("filename") or "local-finance-tracker service")} <small>{esc(e.get("at"))}</small></li>' for e in reversed(events)) or '<li class="empty">No activity recorded yet.</li>'
-    body = f'''<div class="page-head"><h1>Imports</h1><form method="post" action="/scan"><button class="button" type="submit">scan inbox</button></form></div><section class="panel"><div class="table-wrap"><table><thead><tr><th>File</th><th>Status</th><th></th></tr></thead><tbody>{inbox_rows}</tbody></table></div></section>{rejected_panel}<section class="panel"><h2>History</h2><div class="table-wrap"><table><thead><tr><th>Imported</th><th>File</th><th>Rows</th><th>Review</th></tr></thead><tbody>{import_rows}</tbody></table></div></section><section class="panel"><h2>Activity</h2><ul class="activity">{activity}</ul></section>'''
-    return shell("Imports", "imports", body, notice)
+    activity = "".join(f'<li><span class="activity-dot"></span><b>{esc(e.get("event"))}</b> · {esc(e.get("filename") or "Coin service")} <small>{esc(e.get("at"))}</small></li>' for e in reversed(events)) or '<li class="empty">No activity recorded yet.</li>'
+
+    bank_status = _bank_sync_snapshot()
+    if bank_status.get("configured"):
+        days_left = bank_status.get("days_until_expiry")
+        valid_until = str(bank_status.get("valid_until") or "")[:10]
+        if isinstance(days_left, int) and days_left <= 0:
+            consent_pill = '<span class="pill pill-error">consent expired</span>'
+        elif isinstance(days_left, int) and days_left <= 14:
+            consent_pill = f'<span class="pill pill-warn">{days_left}d left · expires {esc(valid_until)}</span>'
+        elif isinstance(days_left, int):
+            consent_pill = f'<span class="pill">{days_left}d left · expires {esc(valid_until)}</span>'
+        else:
+            consent_pill = '<span class="pill">configured</span>'
+        acct_rows_list = []
+        for a in (bank_status.get("accounts") or []):
+            err_code = a.get("last_error_code")
+            acct_badge = f'<span class="pill pill-error">{esc(err_code)}</span>' if err_code else '<span class="pill">ok</span>'
+            acct_rows_list.append(
+                f'<tr><td>{esc(a.get("account_name") or a.get("display_name"))}</td>'
+                f'<td>{esc(a.get("canonical_number") or a.get("account_number"))}</td>'
+                f'<td>{esc(a.get("last_booked_date") or "—")}</td>'
+                f'<td>{esc(_format_relative_age(a.get("last_success_at")))}</td>'
+                f'<td>{acct_badge}</td></tr>'
+            )
+        acct_rows = "".join(acct_rows_list) or '<tr><td colspan="5" class="empty">No synced accounts recorded yet. Run Sync now to link NatWest accounts.</td></tr>'
+        run_rows = "".join(
+            f'<tr><td>{esc(str(r.get("started_at") or "")[:19].replace("T", " "))}</td>'
+            f'<td>{esc(r.get("trigger"))}</td>'
+            f'<td>{esc(r.get("status"))}</td>'
+            f'<td>{int(r.get("transactions_imported") or 0)}</td>'
+            f'<td>{int(r.get("duplicates_skipped") or 0)}</td>'
+            f'<td class="reject-reason">{esc(r.get("error_summary") or "")}</td></tr>'
+            for r in (bank_status.get("recent_runs") or [])
+        ) or '<tr><td colspan="6" class="empty">No sync runs yet.</td></tr>'
+        is_running = bool(bank_status.get("running"))
+        sync_btn_label = '<span class="loading-spinner" aria-hidden="true"></span> Syncing…' if is_running else "sync now"
+        sync_btn_disabled = " disabled" if is_running else ""
+        provider_label = str(bank_status.get("provider") or "Synci (SimpleFIN)")
+        backfill_btn = (
+            f'<form method="post" action="/bank-sync" data-bank-sync-form>'
+            f'<input type="hidden" name="mode" value="backfill">'
+            f'<button class="button button-quiet" type="submit"{sync_btn_disabled}>backfill (90d)</button></form>'
+            if _active_bank_provider() == "synci" else ""
+        )
+        bank_panel = (
+            f'<section class="panel" data-bank-sync-panel data-bank-running="{"true" if is_running else "false"}">'
+            f'<div class="panel-head"><div><h2>Bank sync · NatWest ({esc(provider_label)})</h2> {consent_pill}</div>'
+            f'<div class="alert-actions"><form method="post" action="/bank-sync" data-bank-sync-form>'
+            f'<button class="button" type="submit"{sync_btn_disabled}>{sync_btn_label}</button>'
+            f'<small class="save-state" data-bank-sync-state aria-live="polite"></small></form>{backfill_btn}</div></div>'
+            f'<div class="table-wrap"><table><thead><tr><th>Account</th><th>Number</th><th>Last booked</th><th>Last sync</th><th>Status</th></tr></thead><tbody>{acct_rows}</tbody></table></div>'
+            f'<div class="table-wrap" style="margin-top:10px"><table><thead><tr><th>Started (UTC)</th><th>Trigger</th><th>Status</th><th>Imported</th><th>Skipped</th><th>Note</th></tr></thead><tbody>{run_rows}</tbody></table></div>'
+            f'</section>'
+        )
+    else:
+        bank_panel = (
+            '<section class="panel"><div class="panel-head"><h2>Bank sync · NatWest (Synci)</h2>'
+            '<span class="pill">not configured</span></div>'
+            '<small>Connect NatWest on <strong>synci.io</strong> (SimpleFIN destination), then run '
+            '<code>./.venv/bin/python src/synci_sync.py claim</code>. See README.md for setup steps.</small></section>'
+        )
+
+    body = f'''<div class="page-head"><h1>Imports</h1><form method="post" action="/scan"><button class="button" type="submit">scan inbox</button></form></div>{bank_panel}<section class="panel"><div class="table-wrap"><table><thead><tr><th>File</th><th>Status</th><th></th></tr></thead><tbody>{inbox_rows}</tbody></table></div></section>{rejected_panel}<section class="panel"><h2>History</h2><div class="table-wrap"><table><thead><tr><th>Imported</th><th>File</th><th>Rows</th><th>Review</th></tr></thead><tbody>{import_rows}</tbody></table></div></section><section class="panel"><h2>Activity</h2><ul class="activity">{activity}</ul></section>'''
+    return shell("Imports", "imports", body, notice, bank_status=bank_status)
 
 
 def tools_page(notice: str = "") -> str:
@@ -648,7 +828,7 @@ def error_review_page(notice: str = "") -> str:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "LocalFinanceTracker/1.0"
+    server_version = "Coin/1.0"
     protocol_version = "HTTP/1.1"
 
     def log_message(self, *_args) -> None:
@@ -696,10 +876,10 @@ class Handler(BaseHTTPRequestHandler):
             f'<p>{esc(error)}</p><p>Fix the issue, then try again.</p></section>'
             if error else ""
         )
-        body = f'''<div class="page-head"><div><div class="eyebrow">FIRST RUN</div><h1>Set up your local local-finance-tracker</h1><p>local-finance-tracker is ready to create a private database on this computer.</p></div></div>
+        body = f'''<div class="page-head"><div><div class="eyebrow">FIRST RUN</div><h1>Set up your local Coin</h1><p>Coin is ready to create a private database on this computer.</p></div></div>
         {error_html}<section class="panel"><h2>What setup does</h2><p>Creates an empty SQLite database and the folders used for statement imports and archives. It does not download, upload, or import any financial data.</p><p>Your database and statements stay on this computer. Import your own bank CSV statements after setup; do not copy somebody else's database if it contains their financial records.</p><form method="post" action="/setup"><button type="submit">Create my database</button></form></section>
-        <section class="panel"><h2>After setup</h2><p>local-finance-tracker will open its overview. Use the Imports page to add your own CSV statements. You can stop the app at any time with Ctrl-C in the terminal.</p></section>'''
-        return shell("Set up local-finance-tracker", "", body)
+        <section class="panel"><h2>After setup</h2><p>Coin will open its overview. Use the Imports page to add your own CSV statements. You can stop the app at any time with Ctrl-C in the terminal.</p></section>'''
+        return shell("Set up Coin", "", body)
 
     def _validate_local_request(self, *, require_origin: bool) -> bool:
         if self.client_address[0] not in {"127.0.0.1", "::1"}:
@@ -714,14 +894,14 @@ class Handler(BaseHTTPRequestHandler):
             return True
         fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
         if fetch_site and fetch_site not in {"same-origin", "none"}:
-            self.respond("Requests must come from the local local-finance-tracker page.", 403, "text/plain; charset=utf-8")
+            self.respond("Requests must come from the local Coin page.", 403, "text/plain; charset=utf-8")
             return False
         allowed_origins = {f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}", f"http://[::1]:{PORT}"}
         origin = (self.headers.get("Origin") or "").strip()
         if origin:
             if origin in allowed_origins and urlparse(origin).netloc == host:
                 return True
-            self.respond("Requests must come from the local local-finance-tracker page.", 403, "text/plain; charset=utf-8")
+            self.respond("Requests must come from the local Coin page.", 403, "text/plain; charset=utf-8")
             return False
         referer = (self.headers.get("Referer") or "").strip()
         if referer:
@@ -729,7 +909,7 @@ class Handler(BaseHTTPRequestHandler):
             ref_origin = f"{parsed_ref.scheme}://{parsed_ref.netloc}"
             if ref_origin in allowed_origins and parsed_ref.netloc == host:
                 return True
-        self.respond("Requests must come from the local local-finance-tracker page.", 403, "text/plain; charset=utf-8")
+        self.respond("Requests must come from the local Coin page.", 403, "text/plain; charset=utf-8")
         return False
 
     def _setup_database(self) -> None:
@@ -787,10 +967,9 @@ class Handler(BaseHTTPRequestHandler):
             with db() as connection:
                 exact_matches = apply_exact_training_matches(connection)
                 merchant_matches = apply_merchant_training_matches(connection)
+                signature = _review_cache_signature(connection)
             count = exact_matches + merchant_matches
             notice = f"Automatically matched {count} transaction(s) to reviewed training data." if count else ""
-            stat = DATABASE.stat()
-            signature = (stat.st_mtime_ns, stat.st_size, date.today().isoformat())
             global _review_page_cache_signature, _review_page_cache_html
             with _review_page_cache_lock:
                 if not count and signature == _review_page_cache_signature:
@@ -802,6 +981,8 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(page)
         elif parsed.path == "/imports":
             self.respond(imports_page())
+        elif parsed.path == "/bank-sync/status":
+            self.respond(json.dumps(_bank_sync_snapshot()), content_type="application/json; charset=utf-8")
         elif parsed.path == "/tools":
             self.respond(tools_page())
         elif parsed.path == "/training":
@@ -836,6 +1017,30 @@ class Handler(BaseHTTPRequestHandler):
                 results = scan_once()
                 summary = ", ".join(f"{count} {name}" for name,count in results.items() if count)
                 self.respond(imports_page("Inbox checked: " + (summary or "no stable CSV ready yet")))
+            elif parsed.path == "/bank-sync":
+                mode = (form.get("mode") or [""])[0].strip()
+                started = _start_bank_sync(trigger="manual", backfill=(mode == "backfill"), force=(mode == "backfill"))
+                if "application/json" in self.headers.get("Accept", ""):
+                    self.respond(
+                        json.dumps({"ok": True, "started": started, "running": True, "mode": mode or "sync"}),
+                        content_type="application/json; charset=utf-8",
+                    )
+                else:
+                    msg = (
+                        ("90-day backfill started in the background." if mode == "backfill" else "Bank sync started in the background.")
+                        if started
+                        else "A bank sync is already running."
+                    )
+                    self.respond(imports_page(msg))
+            elif parsed.path == "/bank-sync/alerts/dismiss":
+                alert_key = (form.get("alert_key") or [""])[0].strip()
+                if alert_key:
+                    enable_banking.dismiss_alert(DATABASE, alert_key)
+                    _invalidate_bank_status_cache()
+                if "application/json" in self.headers.get("Accept", ""):
+                    self.respond(json.dumps({"ok": True, "alert_key": alert_key}), content_type="application/json; charset=utf-8")
+                else:
+                    self.redirect("/imports")
             elif parsed.path == "/categorize":
                 self._categorize(form)
             elif parsed.path == "/categorize-bulk":
@@ -1034,15 +1239,16 @@ def main() -> None:
         for folder in (INBOX, ARCHIVED, REJECTED):
             folder.mkdir(parents=True, exist_ok=True)
         start_watcher()
+        start_bank_sync_scheduler()
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     server.daemon_threads = True
-    print(f"local-finance-tracker is running at http://127.0.0.1:{PORT}")
+    print(f"Coin is running at http://127.0.0.1:{PORT}")
     print(f"Drop NatWest CSV statements into: {INBOX}")
     print("Keep this process running while you want the folder watcher active. Press Ctrl-C to stop.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nStopping local-finance-tracker.")
+        print("\nStopping Coin.")
     finally:
         server.server_close()
 

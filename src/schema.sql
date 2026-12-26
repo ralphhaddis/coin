@@ -56,6 +56,14 @@ CREATE INDEX transactions_account_date_idx
 CREATE INDEX transactions_category_idx
     ON transactions(category_id);
 
+CREATE INDEX transactions_review_pending_idx
+    ON transactions(transaction_date DESC, transaction_id DESC)
+    WHERE review_required = 1 OR category_id IS NULL;
+
+CREATE INDEX transactions_confirmed_spend_idx
+    ON transactions(category_id, transaction_date DESC)
+    WHERE review_required = 0 AND amount_pence < 0;
+
 CREATE TABLE training_imports (
     training_import_id INTEGER PRIMARY KEY,
     filename           TEXT NOT NULL,
@@ -92,6 +100,10 @@ CREATE UNIQUE INDEX training_examples_source_transaction_idx
     ON training_examples(source_transaction_id)
     WHERE source_transaction_id IS NOT NULL;
 
+CREATE INDEX training_examples_manual_idx
+    ON training_examples(label_origin)
+    WHERE label_origin = 'manual';
+
 CREATE TABLE error_review_decisions (
     decision_id INTEGER PRIMARY KEY,
     example_id INTEGER NOT NULL REFERENCES training_examples(example_id),
@@ -109,6 +121,62 @@ CREATE TABLE error_review_decisions (
 );
 CREATE INDEX error_review_decisions_recent_idx ON error_review_decisions(decided_at DESC);
 CREATE INDEX error_review_decisions_example_idx ON error_review_decisions(example_id, decision_id DESC);
+
+CREATE TABLE enable_banking_accounts (
+    account_uid          TEXT PRIMARY KEY,
+    account_id           INTEGER NOT NULL REFERENCES accounts(account_id),
+    identification_hash  TEXT,
+    canonical_number     TEXT,
+    display_name         TEXT,
+    last_booked_date     TEXT,
+    last_success_at      TEXT,
+    last_error_code      TEXT,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    retry_after_utc      TEXT,
+    created_at           TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at           TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX enable_banking_accounts_account_id_idx
+    ON enable_banking_accounts(account_id);
+
+CREATE TABLE enable_banking_entry_refs (
+    account_key     TEXT NOT NULL,
+    entry_reference TEXT NOT NULL,
+    transaction_id  INTEGER NOT NULL REFERENCES transactions(transaction_id) ON DELETE CASCADE,
+    created_at      TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (account_key, entry_reference)
+);
+CREATE INDEX enable_banking_entry_refs_tx_idx
+    ON enable_banking_entry_refs(transaction_id);
+
+CREATE TABLE sync_runs (
+    run_id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at            TEXT NOT NULL,
+    finished_at           TEXT,
+    trigger               TEXT NOT NULL,
+    status                TEXT NOT NULL,
+    accounts_attempted    INTEGER NOT NULL DEFAULT 0,
+    accounts_succeeded    INTEGER NOT NULL DEFAULT 0,
+    transactions_imported INTEGER NOT NULL DEFAULT 0,
+    duplicates_skipped    INTEGER NOT NULL DEFAULT 0,
+    error_code            TEXT,
+    error_summary         TEXT
+);
+CREATE INDEX sync_runs_started_at_idx
+    ON sync_runs(started_at DESC);
+
+CREATE TABLE sync_alerts (
+    alert_key        TEXT PRIMARY KEY,
+    severity         TEXT NOT NULL,
+    title            TEXT NOT NULL,
+    message          TEXT NOT NULL,
+    first_seen_at    TEXT NOT NULL,
+    last_seen_at     TEXT NOT NULL,
+    last_notified_at TEXT,
+    acknowledged_at  TEXT,
+    resolved_at      TEXT,
+    occurrence_count INTEGER NOT NULL DEFAULT 1
+);
 
 INSERT INTO categories (name, kind) VALUES
     ('Uncategorised', 'spending'),

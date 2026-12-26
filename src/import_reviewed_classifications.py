@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Append confirmed rows from a local-finance-tracker classification review CSV to training data."""
+"""Append confirmed rows from a Coin classification review CSV to training data."""
 
 from __future__ import annotations
 
@@ -9,29 +9,24 @@ import hashlib
 import os
 import sqlite3
 import sys
-import unicodedata
-from datetime import date, datetime, timezone
-from decimal import Decimal, InvalidOperation
+from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
+
+from import_natwest import normalise, pounds_to_pence as _csv_pounds_to_pence
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_DATABASE = PROJECT_ROOT / "data" / "local-finance-tracker.sqlite"
+DEFAULT_DATABASE = PROJECT_ROOT / "data" / "coin.sqlite"
 REQUIRED_COLUMNS = {"Source row", "Date", "Type", "Description", "Value", "Account Name", "Predicted Category", "Review Status"}
-
-
-def normalise(value: str) -> str:
-    return " ".join(unicodedata.normalize("NFKC", value).split()).casefold()
 
 
 def pounds_to_pence(value: str, line: int) -> int:
     try:
-        amount = Decimal(value.strip().replace("£", "").replace(",", ""))
-    except (InvalidOperation, AttributeError) as exc:
+        cleaned = value.strip().replace("£", "").replace(",", "")
+    except AttributeError as exc:
         raise ValueError(f"CSV line {line}: invalid Value") from exc
-    if not amount.is_finite() or amount.as_tuple().exponent < -2:
-        raise ValueError(f"CSV line {line}: Value must be a finite amount with at most 2 decimal places")
-    return int(amount * 100)
+    return _csv_pounds_to_pence(cleaned, field="Value", row_number=line)
 
 
 def parse_date(value: str, line: int) -> str:
@@ -109,7 +104,9 @@ def main() -> int:
         parser.error("Review CSV and database must both exist")
     digest = sha256(review_csv)
     try:
-        with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
+        with closing(sqlite3.connect(database, timeout=15)) as connection:
+            connection.execute("PRAGMA busy_timeout = 15000")
+            connection.execute("PRAGMA query_only = ON")
             categories = {row[0] for row in connection.execute("SELECT name FROM categories")}
             already = connection.execute("SELECT training_import_id FROM training_imports WHERE file_sha256=?", (digest,)).fetchone()
         if already:

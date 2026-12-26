@@ -4,8 +4,8 @@ import WebKit
 
 private enum TrackerSettings {
     static let dashboardURL = URL(string: "http://127.0.0.1:8765")!
-    static let bookmarkKey = "TrackerProjectSecurityBookmarkV2"
-    static let fallbackPathKey = "TrackerProjectPathFallback"
+    static let bookmarkKey = "CoinProjectSecurityBookmarkV1"
+    static let fallbackPathKey = "CoinProjectPathFallback"
 }
 
 @MainActor
@@ -18,7 +18,7 @@ private final class TrackerAppDelegate: NSObject, NSApplicationDelegate, WKNavig
     private var window: NSWindow!
     private var webView: WKWebView!
     private var startupView: NSView!
-    private let statusLabel = NSTextField(labelWithString: "Starting local-finance-tracker…")
+    private let statusLabel = NSTextField(labelWithString: "Starting Coin…")
     private let detailLabel = NSTextField(wrappingLabelWithString: "")
     private let spinner = NSProgressIndicator()
     private lazy var retryButton = NSButton(title: "Try again", target: self, action: #selector(startService))
@@ -37,7 +37,7 @@ private final class TrackerAppDelegate: NSObject, NSApplicationDelegate, WKNavig
         NSApp.activate(ignoringOtherApps: true)
 
         guard let project = chooseOrRestoreProjectFolder() else {
-            showStartupError("Choose the local-finance-tracker project folder to continue.")
+            showStartupError("Choose the Coin project folder to continue.")
             return
         }
         projectURL = project
@@ -75,7 +75,7 @@ private final class TrackerAppDelegate: NSObject, NSApplicationDelegate, WKNavig
     @objc private func startService() {
         guard let projectURL else {
             guard let project = chooseOrRestoreProjectFolder() else {
-                showStartupError("Choose the local-finance-tracker project folder to continue.")
+                showStartupError("Choose the Coin project folder to continue.")
                 return
             }
             self.projectURL = project
@@ -101,7 +101,7 @@ private final class TrackerAppDelegate: NSObject, NSApplicationDelegate, WKNavig
                 loadDashboard()
             } else {
                 stopOwnedService()
-                showStartupError("The local service did not start. Check data/service.err.log in the local-finance-tracker folder.")
+                showStartupError("The local service did not start. Check data/service.err.log in the Coin folder.")
             }
         }
     }
@@ -185,12 +185,12 @@ private final class TrackerAppDelegate: NSObject, NSApplicationDelegate, WKNavig
     private func installAppMenu() {
         let mainMenu = NSMenu()
         let appItem = NSMenuItem()
-        appItem.title = "local-finance-tracker"
+        appItem.title = "Coin"
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "Open Inbox", action: #selector(openInbox), keyEquivalent: "i").target = self
         appMenu.addItem(withTitle: "Reload Dashboard", action: #selector(reloadDashboard), keyEquivalent: "r").target = self
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Quit local-finance-tracker", action: #selector(quitTracker), keyEquivalent: "q").target = self
+        appMenu.addItem(withTitle: "Quit Coin", action: #selector(quitTracker), keyEquivalent: "q").target = self
         appItem.submenu = appMenu
         mainMenu.addItem(appItem)
 
@@ -253,13 +253,13 @@ private final class TrackerAppDelegate: NSObject, NSApplicationDelegate, WKNavig
         }
 
         let panel = NSOpenPanel()
-        panel.title = "Choose the local-finance-tracker folder"
-        panel.message = "This one-time choice lets local-finance-tracker access its local database and inbox."
+        panel.title = "Choose the Coin folder"
+        panel.message = "This one-time choice lets Coin access its local database and inbox."
         panel.prompt = "Choose"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
-        if let path = Bundle.main.object(forInfoDictionaryKey: "TrackerProjectPath") as? String {
+        if let path = Bundle.main.object(forInfoDictionaryKey: "CoinProjectPath") as? String {
             panel.directoryURL = URL(fileURLWithPath: path, isDirectory: true)
         }
         guard panel.runModal() == .OK, let selected = panel.url, isValidProjectFolder(selected) else { return nil }
@@ -282,7 +282,7 @@ private final class TrackerAppDelegate: NSObject, NSApplicationDelegate, WKNavig
         let manager = FileManager.default
         return manager.isExecutableFile(atPath: folder.appendingPathComponent(".venv/bin/python").path)
             && manager.fileExists(atPath: folder.appendingPathComponent("src/web.py").path)
-            && manager.fileExists(atPath: folder.appendingPathComponent("data/local-finance-tracker.sqlite").path)
+            && manager.fileExists(atPath: folder.appendingPathComponent("data/coin.sqlite").path)
     }
 
     private func launchPythonService(in project: URL) throws {
@@ -290,11 +290,14 @@ private final class TrackerAppDelegate: NSObject, NSApplicationDelegate, WKNavig
         try FileManager.default.createDirectory(at: dataFolder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let stdoutURL = dataFolder.appendingPathComponent("service.out.log")
         let stderrURL = dataFolder.appendingPathComponent("service.err.log")
-        if !FileManager.default.fileExists(atPath: stdoutURL.path) {
-            FileManager.default.createFile(atPath: stdoutURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        }
-        if !FileManager.default.fileExists(atPath: stderrURL.path) {
-            FileManager.default.createFile(atPath: stderrURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        for logURL in [stdoutURL, stderrURL] {
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: logURL.path),
+               let size = attrs[.size] as? NSNumber, size.int64Value > 2 * 1024 * 1024 {
+                try? Data().write(to: logURL, options: .atomic)
+            }
+            if !FileManager.default.fileExists(atPath: logURL.path) {
+                FileManager.default.createFile(atPath: logURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
+            }
         }
         let out = try FileHandle(forWritingTo: stdoutURL)
         let err = try FileHandle(forWritingTo: stderrURL)
@@ -313,7 +316,7 @@ private final class TrackerAppDelegate: NSObject, NSApplicationDelegate, WKNavig
         environment.removeValue(forKey: "PYTHONUSERBASE")
         environment.removeValue(forKey: "VIRTUAL_ENV")
         environment["PYTHONUNBUFFERED"] = "1"
-        environment["LFT_PORT"] = "8765"
+        environment["COIN_PORT"] = "8765"
         process.environment = environment
         process.standardOutput = out
         process.standardError = err
@@ -325,7 +328,7 @@ private final class TrackerAppDelegate: NSObject, NSApplicationDelegate, WKNavig
                 self.standardOutput = nil
                 self.standardError = nil
                 if ended.terminationStatus != 0 {
-                    self.showStartupError("local-finance-tracker stopped unexpectedly. Check data/service.err.log in the project folder.")
+                    self.showStartupError("Coin stopped unexpectedly. Check data/service.err.log in the project folder.")
                 }
             }
         }
@@ -339,6 +342,13 @@ private final class TrackerAppDelegate: NSObject, NSApplicationDelegate, WKNavig
     private func stopOwnedService() {
         guard serviceWasStartedHere, let process = serviceProcess, process.isRunning else { return }
         process.interrupt()
+        let deadline = Date().addingTimeInterval(2.0)
+        while process.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if process.isRunning {
+            process.terminate()
+        }
         serviceWasStartedHere = false
     }
 
@@ -351,7 +361,7 @@ private final class TrackerAppDelegate: NSObject, NSApplicationDelegate, WKNavig
             request.cachePolicy = .reloadIgnoringLocalCacheData
             if let (data, response) = try? await URLSession.shared.data(for: request),
                let http = response as? HTTPURLResponse, http.statusCode == 200,
-               String(decoding: data.prefix(2048), as: UTF8.self).contains("local-finance-tracker") { return true }
+               String(decoding: data.prefix(2048), as: UTF8.self).contains("Coin") { return true }
             try? await Task.sleep(for: .milliseconds(500))
         } while Date() < deadline
         return false
@@ -368,7 +378,7 @@ private final class TrackerAppDelegate: NSObject, NSApplicationDelegate, WKNavig
         startupView.isHidden = false
         spinner.startAnimation(nil)
         retryButton.isHidden = true
-        statusLabel.stringValue = "Starting local-finance-tracker…"
+        statusLabel.stringValue = "Starting Coin…"
         detailLabel.stringValue = message
     }
 
@@ -376,14 +386,14 @@ private final class TrackerAppDelegate: NSObject, NSApplicationDelegate, WKNavig
         webView.isHidden = true
         startupView.isHidden = false
         spinner.stopAnimation(nil)
-        statusLabel.stringValue = "local-finance-tracker couldn’t start"
+        statusLabel.stringValue = "Coin couldn’t start"
         detailLabel.stringValue = message
         retryButton.isHidden = false
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         hasLoadedDashboard = true
-        window.title = "local-finance-tracker"
+        window.title = "Coin"
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {

@@ -8,19 +8,15 @@ import csv
 import os
 import sqlite3
 import sys
-import unicodedata
 from collections import Counter, defaultdict
+from contextlib import closing
 from pathlib import Path
 
 from classifier_service import make_model, model_text, training_sample_weights
-from import_natwest import DEFAULT_DATABASE, parse_csv
+from import_natwest import DEFAULT_DATABASE, normalise, parse_csv
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-
-
-def normalise(value: str) -> str:
-    return " ".join(unicodedata.normalize("NFKC", value).split()).casefold()
 
 
 def transaction_key(transaction) -> tuple[str, int, str, str]:
@@ -46,14 +42,16 @@ def main() -> int:
     if not source.is_file():
         parser.error(f"Input CSV not found: {source}")
     if not database.is_file():
-        parser.error(f"local-finance-tracker database not found: {database}")
+        parser.error(f"Coin database not found: {database}")
     if output.exists():
         parser.error(f"Output already exists; choose another with --output: {output}")
 
     try:
         transactions, _ = parse_csv(source)
-        with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
+        with closing(sqlite3.connect(database, timeout=15)) as connection:
             connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA busy_timeout = 15000")
+            connection.execute("PRAGMA query_only = ON")
             examples = connection.execute(
                 """SELECT e.transaction_date, e.description, e.description_key,
                           e.amount_pence, e.account_name_key, e.label_origin,

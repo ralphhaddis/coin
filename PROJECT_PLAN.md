@@ -1,4 +1,4 @@
-# local-finance-tracker project plan
+# Coin project plan
 
 ## Goal
 

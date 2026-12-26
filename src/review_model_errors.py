@@ -17,7 +17,7 @@ from evaluate_classifier import chronological_split, make_model, transaction_key
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_DATABASE = PROJECT_ROOT / "data" / "local-finance-tracker.sqlite"
+DEFAULT_DATABASE = PROJECT_ROOT / "data" / "coin.sqlite"
 _holdout_prediction_cache: dict[tuple[str, float, str], dict[int, tuple[str, float]]] = {}
 _holdout_cache_lock = threading.Lock()
 

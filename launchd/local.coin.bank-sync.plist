@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.coin.bank-sync</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__COIN_PROJECT__/.venv/bin/python</string>
+    <string>__COIN_PROJECT__/src/synci_sync.py</string>
+    <string>sync</string>
+    <string>--trigger</string>
+    <string>scheduled</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__COIN_PROJECT__</string>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>StartCalendarInterval</key>
+  <array>
+    <dict>
+      <key>Hour</key>
+      <integer>8</integer>
+      <key>Minute</key>
+      <integer>0</integer>
+    </dict>
+    <dict>
+      <key>Hour</key>
+      <integer>19</integer>
+      <key>Minute</key>
+      <integer>0</integer>
+    </dict>
+  </array>
+  <key>StandardOutPath</key>
+  <string>__COIN_PROJECT__/data/bank-sync.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>__COIN_PROJECT__/data/bank-sync.err.log</string>
+</dict>
+</plist>

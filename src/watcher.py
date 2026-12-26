@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -60,7 +61,9 @@ def _unique_destination(folder: Path, filename: str, suffix: str = "") -> Path:
 
 
 def _existing_hash(database: Path, digest: str) -> bool:
-    with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
+    with closing(sqlite3.connect(database, timeout=15)) as connection:
+        connection.execute("PRAGMA busy_timeout = 15000")
+        connection.execute("PRAGMA query_only = ON")
         return connection.execute("SELECT 1 FROM imports WHERE file_sha256=?", (digest,)).fetchone() is not None
 
 
@@ -68,7 +71,7 @@ def process_file(path: Path, database: Path = DEFAULT_DATABASE) -> str:
     """Import and classify one stable CSV. Returns imported, duplicate, rejected, or retry."""
     if path.suffix.casefold() != ".csv":
         file_type = path.suffix or "(no extension)"
-        reason = f"Unsupported file type {file_type}. local-finance-tracker accepts NatWest CSV exports (.csv). Export or download this statement as CSV, then drop it in inbox/."
+        reason = f"Unsupported file type {file_type}. Coin accepts NatWest CSV exports (.csv). Export or download this statement as CSV, then drop it in inbox/."
         dest = _unique_destination(REJECTED, path.name)
         shutil.move(str(path), dest)
         dest.with_suffix(dest.suffix + ".error.txt").write_text(reason + "\n", encoding="utf-8")
@@ -91,8 +94,10 @@ def process_file(path: Path, database: Path = DEFAULT_DATABASE) -> str:
             shutil.move(str(path), _unique_destination(ARCHIVED, path.name, ".duplicate"))
             _log("duplicate", path.name, f"{len(transactions)} rows; already imported")
             return "duplicate"
-        with sqlite3.connect(database) as connection:
+        with closing(sqlite3.connect(database, timeout=15)) as connection:
             connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute("PRAGMA busy_timeout = 15000")
             new_transactions, overlaps = remove_already_imported_rows(connection, transactions)
             if not new_transactions:
                 commit_import(path, database, [], digest)

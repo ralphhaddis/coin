@@ -7,24 +7,15 @@ import hashlib
 import argparse
 import sqlite3
 import sys
-import unicodedata
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from import_natwest import apply_merchant_training_matches
+from import_natwest import apply_merchant_training_matches, money, normalise
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DATABASE = PROJECT_ROOT / "data" / "local-finance-tracker.sqlite"
-
-
-def normalise(value: str) -> str:
-    return " ".join(unicodedata.normalize("NFKC", value).split()).casefold()
-
-
-def money(pence: int) -> str:
-    return f"£{pence / 100:,.2f}"
+DATABASE = PROJECT_ROOT / "data" / "coin.sqlite"
 
 
 def pending_transactions(connection: sqlite3.Connection, include_all: bool = False) -> list[sqlite3.Row]:
@@ -42,7 +33,7 @@ def pending_transactions(connection: sqlite3.Connection, include_all: bool = Fal
 
 
 def apply_exact_training_matches(connection: sqlite3.Connection) -> int:
-    """Resolve exact historical matches before asking the user to classify anything."""
+    """Resolve exact historical matches in bulk before asking the user to classify anything."""
     rows = connection.execute(
         """SELECT t.transaction_id, t.transaction_date, t.raw_description,
                   t.amount_pence, a.account_name
@@ -50,24 +41,32 @@ def apply_exact_training_matches(connection: sqlite3.Connection) -> int:
            JOIN accounts AS a ON a.account_id = t.account_id
            WHERE t.category_id IS NULL OR t.review_required = 1"""
     ).fetchall()
+    if not rows:
+        return 0
+    lookup_manual: dict[tuple[str, int, str, str], set[int]] = {}
+    lookup_any: dict[tuple[str, int, str, str], set[int]] = {}
+    for tx_date, amt_pence, acct_key, desc_key, cat_id, label_origin in connection.execute(
+        """SELECT transaction_date, amount_pence, account_name_key, description_key,
+                  category_id, label_origin
+           FROM training_examples
+           WHERE transaction_date IS NOT NULL AND amount_pence IS NOT NULL
+             AND account_name_key IS NOT NULL"""
+    ).fetchall():
+        key = (tx_date, amt_pence, acct_key, desc_key)
+        lookup_any.setdefault(key, set()).add(cat_id)
+        if label_origin == "manual":
+            lookup_manual.setdefault(key, set()).add(cat_id)
+
     resolved: list[tuple[int, int]] = []
     for transaction in rows:
-        matches = connection.execute(
-            """SELECT DISTINCT category_id, label_origin = 'manual' AS manually_confirmed
-               FROM training_examples
-               WHERE transaction_date = ? AND amount_pence = ?
-                 AND account_name_key = ? AND description_key = ?""",
-            (
-                transaction["transaction_date"],
-                transaction["amount_pence"],
-                normalise(transaction["account_name"]),
-                normalise(transaction["raw_description"]),
-            ),
-        ).fetchall()
-        confirmed = [match for match in matches if match[1]]
-        candidates = confirmed if confirmed else matches
-        category_ids = {match[0] for match in candidates}
-        if len(category_ids) == 1:
+        key = (
+            transaction["transaction_date"],
+            transaction["amount_pence"],
+            normalise(transaction["account_name"]),
+            normalise(transaction["raw_description"]),
+        )
+        category_ids = lookup_manual.get(key) or lookup_any.get(key)
+        if category_ids and len(category_ids) == 1:
             resolved.append((next(iter(category_ids)), transaction["transaction_id"]))
 
     if resolved:
@@ -208,7 +207,7 @@ def main() -> int:
             return 0
 
         batch_token = uuid.uuid4().hex
-        batch_hash = hashlib.sha256(("local-finance-tracker-manual-review:" + batch_token).encode()).hexdigest()
+        batch_hash = hashlib.sha256(("coin-manual-review:" + batch_token).encode()).hexdigest()
         batch_cursor = connection.execute(
             "INSERT INTO training_imports (filename, file_sha256, row_count) VALUES (?, ?, 0)",
             (f"manual-review-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}", batch_hash),

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create local-finance-tracker's local data directories and initialize or upgrade its SQLite DB."""
+"""Create Coin's local data directories and initialize or upgrade its SQLite DB."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_FILE = Path(__file__).with_name("schema.sql")
 MIGRATIONS_DIR = Path(__file__).with_name("migrations")
-LATEST_MIGRATION = 9
+LATEST_MIGRATION = 11
 
 
 class SetupError(RuntimeError):
@@ -41,10 +41,10 @@ def _infer_applied_migrations(conn: sqlite3.Connection) -> list[int]:
     """Infer historical migrations from schema/data markers for pre-ledger DBs.
 
     Historical versions 3 and 7 are data migrations, so their effect is inferred
-    from canonical category names. Ambiguous or non-local-finance-tracker databases are rejected.
+    from canonical category names. Ambiguous or non-Coin databases are rejected.
     """
     if not _table_exists(conn, "transactions") or not _table_exists(conn, "categories"):
-        raise SetupError("Existing database has no migration history and does not look like a local-finance-tracker database.")
+        raise SetupError("Existing database has no migration history and does not look like a Coin database.")
     tx_cols = _columns(conn, "transactions")
     training_cols = _columns(conn, "training_examples")
     names = _category_names(conn)
@@ -55,7 +55,7 @@ def _infer_applied_migrations(conn: sqlite3.Connection) -> list[int]:
     }:
         raise SetupError(
             "This database predates migration 001. Automatic upgrade is unsafe because migration 001 rebuilds transactions; "
-            "back up the database and migrate it with the matching historical local-finance-tracker version first."
+            "back up the database and migrate it with the matching historical Coin version first."
         )
     # 002 added the source transaction link.
     highest = 1
@@ -106,7 +106,7 @@ def _ensure_ledger(conn: sqlite3.Connection) -> int:
         if versions != list(range(1, max(versions, default=0) + 1)):
             raise SetupError("schema_migrations contains gaps; refusing to upgrade this database.")
         if versions and versions[-1] > LATEST_MIGRATION:
-            raise SetupError(f"Database schema version {versions[-1]} is newer than this local-finance-tracker code (latest {LATEST_MIGRATION}).")
+            raise SetupError(f"Database schema version {versions[-1]} is newer than this Coin code (latest {LATEST_MIGRATION}).")
         return versions[-1] if versions else 0
 
     applied = _infer_applied_migrations(conn)
@@ -132,12 +132,21 @@ def initialize_database(db_path: Path) -> tuple[bool, list[int]]:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     _restrict_mode(db_path.parent, 0o700)
     is_new = not db_path.exists()
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=15)
     try:
         conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 15000")
         if is_new:
             schema = SCHEMA_FILE.read_text(encoding="utf-8")
-            conn.executescript("BEGIN IMMEDIATE;\n" + schema + "\nCREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);\nINSERT INTO schema_migrations(version) VALUES (1),(2),(3),(4),(5),(6),(7),(8),(9);\nCOMMIT;")
+            values = ",".join(f"({v})" for v in range(1, LATEST_MIGRATION + 1))
+            conn.executescript(
+                "BEGIN IMMEDIATE;\n"
+                + schema
+                + "\nCREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);"
+                + f"\nINSERT INTO schema_migrations(version) VALUES {values};\nCOMMIT;"
+            )
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
             _restrict_mode(db_path, 0o600)
             return True, []
 
@@ -165,6 +174,8 @@ def initialize_database(db_path: Path) -> tuple[bool, list[int]]:
             else:
                 conn.executescript("BEGIN IMMEDIATE;\n" + sql + f"\nINSERT INTO schema_migrations(version) VALUES ({version});\nCOMMIT;")
             applied_now.append(version)
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
         return False, applied_now
     except (sqlite3.Error, OSError, SetupError) as exc:
         try:
@@ -182,19 +193,19 @@ def initialize_database(db_path: Path) -> tuple[bool, list[int]]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Create local-finance-tracker's local folders and initialize or safely upgrade its SQLite database."
+        description="Create Coin's local folders and initialize or safely upgrade its SQLite database."
     )
     parser.add_argument(
         "--project-dir", type=Path, default=PROJECT_ROOT,
-        help=f"local-finance-tracker project directory (default: {PROJECT_ROOT})",
+        help=f"Coin project directory (default: {PROJECT_ROOT})",
     )
     parser.add_argument(
         "--db", type=Path,
-        help="database path (default: <project-dir>/data/local-finance-tracker.sqlite)",
+        help="database path (default: <project-dir>/data/coin.sqlite)",
     )
     args = parser.parse_args(argv)
     root = args.project_dir.expanduser().resolve()
-    db_path = args.db.expanduser().resolve() if args.db else root / "data" / "local-finance-tracker.sqlite"
+    db_path = args.db.expanduser().resolve() if args.db else root / "data" / "coin.sqlite"
     try:
         for dirname in ("data", "inbox", "archived", "rejected"):
             folder = root / dirname

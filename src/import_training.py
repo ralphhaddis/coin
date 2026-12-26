@@ -8,16 +8,17 @@ import csv
 import hashlib
 import sqlite3
 import sys
-import unicodedata
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+from import_natwest import normalise
+
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_DATABASE = PROJECT_ROOT / "data" / "local-finance-tracker.sqlite"
+DEFAULT_DATABASE = PROJECT_ROOT / "data" / "coin.sqlite"
 REQUIRED_COLUMNS = {"Description", "Category", "Date", "Value", "Account Name"}
 LABEL_MAP = {"Utilites": "Utilities", "Eating out": "Going out"}
 
@@ -39,10 +40,6 @@ class Example:
         if self.transaction_date is None or self.amount_pence is None or self.account_name_key is None:
             return None
         return (self.transaction_date, self.amount_pence, self.account_name_key, self.description_key)
-
-
-def normalise(value: str) -> str:
-    return " ".join(unicodedata.normalize("NFKC", value).split()).casefold()
 
 
 def to_pence(value: str, row_number: int) -> int:

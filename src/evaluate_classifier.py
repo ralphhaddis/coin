@@ -7,6 +7,7 @@ import argparse
 import sqlite3
 import sys
 from collections import Counter, defaultdict
+from contextlib import closing
 from datetime import date
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from description_cleaner import clean_description
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_DATABASE = PROJECT_ROOT / "data" / "local-finance-tracker.sqlite"
+DEFAULT_DATABASE = PROJECT_ROOT / "data" / "coin.sqlite"
 
 
 def transaction_key(row: sqlite3.Row) -> tuple[str, int, str, str] | None:
@@ -106,8 +107,10 @@ def main() -> int:
         return 2
 
     try:
-        with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
+        with closing(sqlite3.connect(database, timeout=15)) as connection:
             connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA busy_timeout = 15000")
+            connection.execute("PRAGMA query_only = ON")
             rows = connection.execute(
                 """SELECT e.transaction_date, e.description, e.description_key,
                           e.amount_pence, e.account_name_key, e.source_transaction_id,
@@ -124,7 +127,7 @@ def main() -> int:
         if not train_rows or not test_rows:
             raise ValueError("The date split produced an empty training or test set")
 
-        print("local-finance-tracker local classifier evaluation")
+        print("Coin local classifier evaluation")
         print("=" * 34)
         print(f"Labelled examples: {len(rows)}")
         print(f"Training examples: {len(train_rows)}")

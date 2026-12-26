@@ -1,4 +1,4 @@
--- Apply once to an existing local-finance-tracker database. This preserves existing transactions.
+-- Apply once to an existing Coin database. This preserves existing transactions.
 PRAGMA foreign_keys = OFF;
 BEGIN IMMEDIATE;
 

@@ -14,7 +14,7 @@ if [[ ! -x "$PYTHON" ]]; then
 fi
 
 if ! "$PYTHON" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'; then
-  echo "local-finance-tracker requires Python 3.10 or newer. Recreate .venv with a supported Python version." >&2
+  echo "Coin requires Python 3.10 or newer. Recreate .venv with a supported Python version." >&2
   exit 1
 fi
 
