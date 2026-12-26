@@ -877,10 +877,10 @@
           const minV = Math.min(...values);
           const maxV = Math.max(...values);
           const span = (maxV - minV) || 1;
-          const w = 112;
-          const h = 28;
-          const padX = 3;
-          const padY = 4;
+          const w = 320;
+          const h = 34;
+          const padX = 4;
+          const padY = 5;
           const step = (w - 2 * padX) / (values.length - 1);
           const coords = values.map((val, idx) => [
             padX + idx * step,

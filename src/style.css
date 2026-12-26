@@ -68,7 +68,8 @@ small { color: var(--muted); font-size: var(--font-small); }
 .stats strong { display: block; color: #f0f3f6; font-size: var(--font-stat); font-weight: 500; margin-top: 3px; font-variant-numeric: tabular-nums; }
 .total-spending strong { color: var(--green); font-size: var(--font-stat-primary); }
 .total-spending-row { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; }
-.spend-sparkline { flex: 0 0 auto; overflow: visible; opacity: .9; }
+.total-spending-row strong { flex: 0 0 auto; }
+.spend-sparkline { flex: 0 1 320px; width: 100%; max-width: 320px; height: auto; overflow: visible; opacity: .9; }
 .sparkline-line { fill: none; stroke: var(--green); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .sparkline-dot { fill: var(--amber); }
 .panel { border: 1px solid var(--line); background: var(--surface); padding: 13px 15px; margin: 0 0 13px; }
