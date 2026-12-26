@@ -877,10 +877,11 @@
           const minV = Math.min(...values);
           const maxV = Math.max(...values);
           const span = (maxV - minV) || 1;
-          const w = 320;
-          const h = 34;
+          const vb = sparklineSvg.viewBox?.baseVal;
+          const w = (vb && vb.width > 0) ? vb.width : 360;
+          const h = (vb && vb.height > 0) ? vb.height : 28;
           const padX = 4;
-          const padY = 5;
+          const padY = 4;
           const step = (w - 2 * padX) / (values.length - 1);
           const coords = values.map((val, idx) => [
             padX + idx * step,

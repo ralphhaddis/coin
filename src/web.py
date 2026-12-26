@@ -445,7 +445,7 @@ def _spending_trend_series(connection: sqlite3.Connection, period: str, anchor: 
     today = date.today()
     if period == "week":
         week_start = anchor - timedelta(days=anchor.weekday())
-        for offset in range(-11, 1):
+        for offset in range(-15, 1):
             ws = week_start + timedelta(days=offset * 7)
             we = ws + timedelta(days=6)
             buckets.append((ws.strftime("%d %b"), ws.isoformat(), we.isoformat()))
@@ -456,13 +456,13 @@ def _spending_trend_series(connection: sqlite3.Connection, period: str, anchor: 
             me = (ms.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
             buckets.append((ms.strftime("%b"), ms.isoformat(), me.isoformat()))
     elif period == "all":
-        for offset in range(-23, 1):
+        for offset in range(-35, 1):
             y, m = _shift_month(today.year, today.month, offset)
             ms = date(y, m, 1)
             me = (ms.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
             buckets.append((ms.strftime("%b %y"), ms.isoformat(), me.isoformat()))
     else:
-        for offset in range(-11, 1):
+        for offset in range(-17, 1):
             y, m = _shift_month(anchor.year, anchor.month, offset)
             ms = date(y, m, 1)
             me = (ms.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
@@ -495,7 +495,7 @@ def _spending_trend_series(connection: sqlite3.Connection, period: str, anchor: 
         {"label": buckets[idx][0], "total": totals[idx], "by_cat": by_cats[idx]}
         for idx in range(len(buckets))
     ]
-    if period == "all":
+    if period in ("week", "month", "all"):
         first_nonzero = next((i for i, item in enumerate(series) if int(item["total"]) > 0), None)
         if first_nonzero is not None and len(series) - first_nonzero >= 2:
             series = series[first_nonzero:]
@@ -508,7 +508,7 @@ def _sparkline_svg(series: list[dict[str, object]], period: str = "month") -> st
     values = [int(item["total"]) for item in series]
     min_v, max_v = min(values), max(values)
     span = (max_v - min_v) or 1
-    w, h, pad_x, pad_y = 320.0, 34.0, 4.0, 5.0
+    w, h, pad_x, pad_y = 360.0, 28.0, 4.0, 4.0
     step = (w - 2 * pad_x) / (len(values) - 1)
     coords = []
     for idx, val in enumerate(values):
@@ -525,11 +525,11 @@ def _sparkline_svg(series: list[dict[str, object]], period: str = "month") -> st
     trend_label = trend_labels.get(period, "Spending trend")
     payload = esc(json.dumps(series, separators=(",", ":")))
     return (
-        f'<svg class="spend-sparkline" viewBox="0 0 320 34" width="320" height="34" '
+        f'<svg class="spend-sparkline" viewBox="0 0 360 28" width="360" height="28" '
         f'role="img" aria-label="{esc(trend_label)}" data-trend-series="{payload}">'
         f'<title>{esc(trend_label)}</title>'
         f'<polyline class="sparkline-line" data-sparkline-line points="{points}"/>'
-        f'<circle class="sparkline-dot" data-sparkline-dot cx="{last_x:.1f}" cy="{last_y:.1f}" r="3"/>'
+        f'<circle class="sparkline-dot" data-sparkline-dot cx="{last_x:.1f}" cy="{last_y:.1f}" r="2.5"/>'
         f'</svg>'
     )
 
