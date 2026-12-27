@@ -289,6 +289,21 @@ def require_initialized_db(connection: sqlite3.Connection, *, error_cls: type[Ba
 def send_macos_notification(title: str, message: str) -> None:
     if sys.platform != "darwin":
         return
+    clean_title = title[:120]
+    clean_message = message[:240]
+    coin_bin = Path.home() / "Applications" / "Coin.app" / "Contents" / "MacOS" / "Coin"
+    if coin_bin.is_file() and os.access(coin_bin, os.X_OK):
+        try:
+            proc = subprocess.run(
+                [str(coin_bin), "--notify", clean_title, clean_message],
+                capture_output=True,
+                timeout=8,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     osascript_bin = "/usr/bin/osascript"
     if not os.path.isfile(osascript_bin):
         return
@@ -299,8 +314,8 @@ def send_macos_notification(title: str, message: str) -> None:
                 "-e",
                 "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run",
                 "--",
-                title[:120],
-                message[:240],
+                clean_title,
+                clean_message,
             ],
             capture_output=True,
             timeout=5,

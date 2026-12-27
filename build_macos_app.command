@@ -30,7 +30,7 @@ xcrun actool --compile "$COIN_CONTENTS/Resources" --platform macosx \
 
 xcrun swiftc -parse-as-library -swift-version 5 \
   "$COIN_PROJECT/macos/launcher/main.swift" \
-  -framework AppKit -framework Foundation -framework WebKit \
+  -framework AppKit -framework Foundation -framework UserNotifications -framework WebKit \
   -o "$COIN_CONTENTS/MacOS/Coin"
 
 # Also build the optional Apple Foundation Models narrator helper if available.

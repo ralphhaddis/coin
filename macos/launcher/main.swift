@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import UserNotifications
 import WebKit
 
 private enum TrackerSettings {
@@ -9,7 +10,7 @@ private enum TrackerSettings {
 }
 
 @MainActor
-private final class TrackerAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate {
+private final class TrackerAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, UNUserNotificationCenterDelegate {
 
     private var window: NSWindow!
     private var webView: WKWebView!
@@ -29,6 +30,10 @@ private final class TrackerAppDelegate: NSObject, NSApplicationDelegate, WKNavig
     private var standardError: FileHandle?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+
         buildWindow()
         NSApp.activate(ignoringOtherApps: true)
 
@@ -404,12 +409,88 @@ private final class TrackerAppDelegate: NSObject, NSApplicationDelegate, WKNavig
         }
         return nil
     }
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .list, .sound])
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        Task { @MainActor in
+            self.window?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        completionHandler()
+    }
+}
+
+private final class NotificationSenderDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    private let title: String
+    private let body: String
+
+    init(title: String, body: String) {
+        self.title = title
+        self.body = body
+        super.init()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.requestAuthorization(options: [.alert, .sound]) { granted, error in
+            if let error {
+                FileHandle.standardError.write(Data("Notification permission error: \(error.localizedDescription)\n".utf8))
+                exit(1)
+            }
+            guard granted else {
+                FileHandle.standardError.write(Data("Notifications denied for Coin. Enable them in System Settings → Notifications → Coin.\n".utf8))
+                exit(1)
+            }
+            let content = UNMutableNotificationContent()
+            content.title = self.title
+            content.body = self.body
+            content.sound = .default
+            let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+            center.add(request) { addError in
+                if let addError {
+                    FileHandle.standardError.write(Data("Failed to deliver notification: \(addError.localizedDescription)\n".utf8))
+                    exit(1)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                    exit(0)
+                }
+            }
+        }
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .list, .sound])
+    }
 }
 
 @main
 private struct TrackerNativeApp {
     @MainActor
     static func main() {
+        let args = CommandLine.arguments
+        if let flagIdx = args.firstIndex(of: "--notify"), flagIdx + 2 < args.count {
+            let app = NSApplication.shared
+            app.setActivationPolicy(.prohibited)
+            let delegate = NotificationSenderDelegate(title: args[flagIdx + 1], body: args[flagIdx + 2])
+            app.delegate = delegate
+            app.run()
+            return
+        }
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
         let delegate = TrackerAppDelegate()
