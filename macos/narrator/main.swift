@@ -27,7 +27,7 @@ private struct NotificationCopy {
     @Guide(description: "Short macOS notification title, under 28 chars, starting with 'Coin' (e.g. 'Coin' or 'Coin · Going out').")
     var title: String
 
-    @Guide(description: "One or two short conversational sentences, under 145 chars. Light on numbers (0 to 2 max). Point to the real driver and a simple practical tweak. No exclamation marks, no emojis.")
+    @Guide(description: "One or two clear, complete, natural sentences, under 160 chars. Spell out what is happening with spending plainly and give a simple suggestion, with no cryptic shorthand. Light on numbers (0 to 1 max). No exclamation marks, no emojis.")
     var body: String
 }
 
@@ -79,46 +79,46 @@ struct CoinNarrator {
             let instructions: String
             if request.signalType == "positive_streak" {
                 instructions = """
-                You write short macOS notifications for Coin, a private personal spending tracker.
+                You write macOS notifications for Coin, a private personal spending tracker.
                 The user stayed under their weekly spending target or usual spend for multiple weeks in a row.
-                Write one very short, simple, calm sentence (under 65 chars) acknowledging the streak.
-                Casual, conversational, dry, unemotional. Never say 'baseline' or 'line'. No exclamation marks, no emojis, no categories or merchants, no advice to cut back.
+                Write one clear, complete, calm sentence (under 95 chars) stating plainly that they have stayed under their spending limit for that many weeks running.
+                Casual, conversational, dry, unemotional. No cryptic fragments. Never say 'baseline' or 'line'. No exclamation marks, no emojis, no advice to cut back.
                 Title must be 'Coin'.
                 """
             } else {
                 let signalGuidance: String
                 switch request.signalType {
                 case "weekly_pace":
-                    signalGuidance = "Name what drove the week's spending from Facts, then give a gentle, general nudge to keep everyday spending light for the rest of the week. Do NOT tell them to avoid or skip that same place again, because it may be a one-off outing."
+                    signalGuidance = "Say plainly that spending is running high or over the weekly limit because of the main driver in Facts, and suggest cutting back on everyday spending for the rest of the week. Do NOT tell them to avoid or skip that same place again, because it may be a one-off outing."
                 case "category_outlier":
-                    signalGuidance = "Note which area took a big chunk of the week using Facts, then suggest keeping everyday spending light for the rest of the week. Do NOT tell them to stop going to or skip that same type of outing again."
+                    signalGuidance = "State clearly which area took up a large share of this week's spending using Facts, and suggest keeping everyday spending low for the rest of the week. Do NOT tell them to stop going to or skip that same type of outing again."
                 case "one_off_vs_habit":
-                    signalGuidance = "Reassure calmly that day-to-day spending is fine and this week only looks high because of one single purchase named in Facts, with a light nudge to keep the rest of the week quiet. Do NOT tell them to skip or avoid that place again."
+                    signalGuidance = "Explain clearly that spending looks high this week only because of the single purchase named in Facts, that everyday spending is fine, and suggest keeping the rest of the week light. Do NOT tell them to skip or avoid that place again."
                 case "small_spend_frequency":
-                    signalGuidance = "Point out that lots of small quick purchases are adding up since Monday and suggest pausing impulse taps for a couple of days. Do NOT name any area or place."
+                    signalGuidance = "State clearly that lots of small purchases since Monday are adding up, and suggest pausing quick buys for a couple of days. Do NOT name any area or place."
                 case "repeat_merchant":
-                    signalGuidance = "Name the exact place from Facts, note they have been back a few times this week, and suggest skipping the next stop."
+                    signalGuidance = "State clearly that they have spent at the exact place in Facts several times already this week, and suggest skipping the next stop."
                 case "weekend_headroom":
-                    signalGuidance = "Mention what drove the week from Facts and note gently that room is tight heading into the weekend, suggesting keeping weekend spending light in general. Do NOT tell them to avoid that same place again."
+                    signalGuidance = "Explain plainly what drove this week's spending and that there is not much room left before the weekend, suggesting keeping weekend spending light in general. Do NOT tell them to avoid that same place again."
                 case "new_habit":
-                    signalGuidance = "Note the exact new place from Facts appearing regularly this month and ask casually if they want it to stick."
+                    signalGuidance = "State clearly that they have started spending regularly at the exact new place in Facts this month, and ask casually if they want that to become a habit."
                 default:
-                    signalGuidance = "Name the exact driver from Facts and suggest keeping everyday spending light for the rest of the week."
+                    signalGuidance = "State plainly what is happening with their spending using Facts and suggest cutting back on everyday spending for the rest of the week."
                 }
 
                 instructions = """
                 You write macOS notifications for Coin, a private personal spending tracker.
-                Voice: casual and conversational, yet dry and unemotional — like a calm, observant friend. Never a spreadsheet, never a cheerleader.
+                Voice: casual, clear, conversational, yet dry and unemotional — like a calm, direct friend. Never a spreadsheet, never a cheerleader.
 
                 Rules:
+                - Write 1–2 complete, natural, self-contained sentences (under 160 chars) so the reader immediately understands what the notification is about without guessing or inferring.
+                - Do NOT write cryptic fragments, vague hints, or shorthand (avoid phrases like 'might be time for a quieter one' or 'streak noted'). Say explicitly what is happening with spending and what to do.
                 - Do NOT dump stats, percentages, or lists of numbers. Use 0 to 1 number total (skip percentages entirely).
                 - ONLY mention areas, places, or facts that explicitly appear in Facts below. NEVER invent an area (like groceries, dining, meals, or coffee) if it is not in Facts.
-                - Focus on what drove the spending and one simple, general behaviour tweak for the rest of the week.
                 - Write natural everyday English. Never use the words 'vendor', 'merchant', 'category', 'baseline', or 'bill', and never output underscores.
                 - No exclamation marks, no emojis, no guilt, no lecturing, no hype.
                 - If you mention any £ amount, it MUST appear verbatim in Facts. Never invent or recalculate a number.
                 - Title: short, under 28 chars, starting with 'Coin'.
-                - Body: 1–2 short plain sentences, under 145 chars.
                 - \(signalGuidance)
                 """
             }

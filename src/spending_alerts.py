@@ -433,7 +433,7 @@ def detect_signals(
                     facts=facts,
                     allowed_amounts_pence=allowed,
                     fallback_title="Coin · Over for the week",
-                    fallback_body=f"Already past your weekly limit{driver_note}. Worth keeping the rest of the week quiet.",
+                    fallback_body=f"You have already gone over your weekly spending limit{driver_note}, so try to keep spending low for the rest of the week.",
                 ))
             elif cur_wtd >= int(target * 0.75) and projected > int(target * 1.10):
                 per_day = int(round(remaining / max(remaining_days, 1)))
@@ -459,8 +459,8 @@ def detect_signals(
                     allowed_amounts_pence=allowed,
                     fallback_title="Coin · Moving fast",
                     fallback_body=(
-                        f"Moving a bit fast for a {day_name}{driver_note}. "
-                        f"Worth keeping everyday spending light with {_fmt_gbp(remaining)} left."
+                        f"Your spending is moving fast for a {day_name}{driver_note}, "
+                        f"with {_fmt_gbp(remaining)} left to stay under your weekly limit."
                     ),
                 ))
         elif len(completed_weeks) >= 4 and usual_wtd_pence > 0:
@@ -485,7 +485,7 @@ def detect_signals(
                     facts=facts,
                     allowed_amounts_pence=allowed,
                     fallback_title="Coin · Heavier week",
-                    fallback_body=f"Spending is running ahead of your usual {day_name}{driver_note}.{driver_ease}",
+                    fallback_body=f"Your spending is running ahead of a usual {day_name}{driver_note}, so it may be worth cutting back for the rest of the week.",
                 ))
 
     # 2. Pre-weekend headroom (Thu/Fri only, target set, near limit)
@@ -507,8 +507,8 @@ def detect_signals(
                 allowed_amounts_pence={remaining, usual_fri_sun_pence, target, cur_wtd},
                 fallback_title="Coin · Tight weekend",
                 fallback_body=(
-                    f"Only {_fmt_gbp(remaining)} left heading into the weekend{driver_note}. "
-                    "Might be a good one to keep low-key."
+                    f"You only have {_fmt_gbp(remaining)} left before the weekend{driver_note}, "
+                    "so it may help to keep weekend spending light."
                 ),
             ))
 
@@ -539,8 +539,8 @@ def detect_signals(
                 allowed_amounts_pence={cat_wtd, med_pence, cur_wtd},
                 fallback_title=f"Coin · {cat}",
                 fallback_body=(
-                    f"{cat} took a big chunk of the week ({_fmt_gbp(cat_wtd)}). "
-                    "Worth keeping everyday spending light for the rest of the week."
+                    f"{cat} has taken up a large share of your spending this week ({_fmt_gbp(cat_wtd)}), "
+                    "so try to keep everyday spending low for the rest of the week."
                 ),
             )
             if best_cat_signal is None or cand.severity > best_cat_signal.severity:
@@ -573,8 +573,8 @@ def detect_signals(
                     allowed_amounts_pence={cur_wtd, big_amt, rest_amt},
                     fallback_title="Coin · Mostly one-off",
                     fallback_body=(
-                        f"Mostly one {biggest['category']} charge ({_fmt_gbp(big_amt)}). "
-                        "Day-to-day is fine — just keep the rest of the week light."
+                        f"Your week looks high because of one {biggest['category']} charge of {_fmt_gbp(big_amt)}, "
+                        "while everyday spending is fine—just keep the rest of the week light."
                     ),
                 ))
 
@@ -596,8 +596,8 @@ def detect_signals(
                 allowed_amounts_pence={small_total, cur_wtd, 1500},
                 fallback_title="Coin · Small stuff adding up",
                 fallback_body=(
-                    f"Lots of small taps since Monday ({small_count} under £15). "
-                    "Those are quietly eating into the week."
+                    f"You have made {small_count} small purchases under £15 since Monday, "
+                    "so it may help to pause quick buys for a couple of days."
                 ),
             ))
 
@@ -622,7 +622,7 @@ def detect_signals(
                 },
                 allowed_amounts_pence={mtotal, cur_wtd},
                 fallback_title=f"Coin · {label}",
-                fallback_body=f"You have hit {label} {len(mrows)} times already this week. Might be worth skipping the next one.",
+                fallback_body=f"You have spent at {label} {len(mrows)} times already this week, so it may be worth skipping the next stop.",
             )
             if best_merch_signal is None or mtotal > max(best_merch_signal.allowed_amounts_pence or {0}):
                 best_merch_signal = cand
@@ -652,10 +652,7 @@ def detect_signals(
                 },
                 allowed_amounts_pence={streak_avg, baseline_wk},
                 fallback_title="Coin · High-spend run",
-                fallback_body=(
-                    f"That is {over_streak} straight weeks over your {label}. "
-                    "Might be time for a quieter one."
-                ),
+                fallback_body=f"You have been over your spending {label} for {over_streak} weeks running, maybe cut back for a bit.",
             ))
     if len(completed_weeks) >= 12:
         cutoff_30 = ref_day - timedelta(days=30)
@@ -690,8 +687,8 @@ def detect_signals(
                     allowed_amounts_pence={last_30_total, prev_30_avg, top_cat_amt},
                     fallback_title="Coin · Spending drifting up",
                     fallback_body=(
-                        f"Your last month has crept up on the one before"
-                        + (f", mostly through {top_cat}." if top_cat else ".")
+                        "Your spending over the last month has crept above your usual pace"
+                        + (f", mostly from {top_cat}, so it may be worth cutting back for a bit." if top_cat else ", so it may be worth cutting back for a bit.")
                     ),
                 ))
 
@@ -718,7 +715,7 @@ def detect_signals(
                 },
                 allowed_amounts_pence={new_total},
                 fallback_title="Coin · New habit",
-                fallback_body=f"{label} is a new regular this month ({len(new_rows)} visits). Worth checking if you want that to stick.",
+                fallback_body=f"You have spent at {label} {len(new_rows)} times this month for the first time, worth checking if you want that to become a habit.",
             ))
 
     # 9. Quiet positive streak (Sunday only, short & simple)
@@ -742,7 +739,7 @@ def detect_signals(
                 },
                 allowed_amounts_pence={cur_wtd, baseline_wk},
                 fallback_title="Coin",
-                fallback_body=f"{under_streak} weeks under {label}. Steady going.",
+                fallback_body=f"You have stayed under your spending {label} for {under_streak} weeks in a row. Good going.",
             ))
 
     signals.sort(key=lambda s: s.severity, reverse=True)
@@ -765,7 +762,7 @@ def validate_copy(title: str, body: str, signal: SpendingSignal) -> bool:
     b = (body or "").strip()
     if not t or not b:
         return False
-    if len(t) > 48 or len(b) > 165:
+    if len(t) > 48 or len(b) > 185:
         return False
     if "!" in t or "!" in b:
         return False

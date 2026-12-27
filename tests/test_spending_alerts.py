@@ -162,7 +162,7 @@ class SpendingAlertsTestCase(unittest.TestCase):
             )
             sigs2 = sa.detect_signals(conn, settings2, today=sunday)
         self.assertEqual([s.signal_type for s in sigs2], ["positive_streak"])
-        self.assertIn("4 weeks under target", sigs2[0].fallback_body)
+        self.assertIn("stayed under your spending target for 4 weeks", sigs2[0].fallback_body)
 
     def test_small_spend_frequency_detector(self) -> None:
         thursday = date(2026, 12, 24)
